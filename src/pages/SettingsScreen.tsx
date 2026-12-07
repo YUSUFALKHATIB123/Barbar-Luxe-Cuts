@@ -2,6 +2,7 @@
 import React, { useState, useRef } from 'react';
 import { useApp } from '../app/App';
 import { firebase } from '../services/FirebaseMock';
+import { isCustomerRole, isManagerOrOwnerRole } from '../types';
 
 interface Props {
   onBack: () => void;
@@ -112,7 +113,8 @@ const SettingsScreen: React.FC<Props> = ({ onBack, onHistory, onAdmin, onLogout 
           <>
             <h2 className="text-2xl font-black text-white">{user?.name}</h2>
             <p className="text-slate-500 text-sm font-bold uppercase tracking-widest">
-                {user?.role === 'admin' ? (language === 'ar' ? 'مدير الصالة' : 'Branch Manager') : 
+                {user?.role === 'owner' ? (language === 'ar' ? 'مالك الصالون' : 'Salon Owner') :
+                 isManagerOrOwnerRole(user?.role) ? (language === 'ar' ? 'مدير الصالة' : 'Branch Manager') : 
                  user?.role === 'barber' ? (language === 'ar' ? 'حلاق' : 'Barber') : 
                  (language === 'ar' ? 'عميل مميز' : 'Premium Client')}
             </p>
@@ -173,7 +175,7 @@ const SettingsScreen: React.FC<Props> = ({ onBack, onHistory, onAdmin, onLogout 
                 </span>
               </button>
               
-              {user?.role === 'user' && (
+              {isCustomerRole(user?.role) && (
                 <>
                   <button 
                     onClick={async () => {
@@ -237,7 +239,7 @@ const SettingsScreen: React.FC<Props> = ({ onBack, onHistory, onAdmin, onLogout 
                 </>
               )}
               
-              {user?.role === 'admin' && onAdmin && (
+              {isManagerOrOwnerRole(user?.role) && onAdmin && (
                 <button onClick={onAdmin} className="w-full flex items-center justify-between p-4 rounded-2xl hover:bg-white/5 transition-colors group">
                     <div className="flex items-center gap-4">
                         <div className="w-10 h-10 rounded-xl bg-primary/10 flex items-center justify-center">

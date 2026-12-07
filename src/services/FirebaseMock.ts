@@ -1,5 +1,5 @@
 
-import { User, Role, Booking, BookingStatus, FinancialRecord, Salary, BranchService, Favorite, Coupon, Referral, PaymentHistory, NotificationSettings, AvailabilityStatus, BarberAvailability, WorkingHours, CustomerNote, BarberService, BarberReport, BulkNotification, CustomerAnalytics, BranchSettings, BackupData } from '../types';
+import { User, Role, Booking, BookingStatus, FinancialRecord, Salary, BranchService, Favorite, Coupon, Referral, PaymentHistory, NotificationSettings, AvailabilityStatus, BarberAvailability, WorkingHours, CustomerNote, BarberService, BarberReport, BulkNotification, CustomerAnalytics, BranchSettings, BackupData, isManagerOrOwnerRole } from '../types';
 import { auth, db, googleProvider, storage, IS_DEMO_FIREBASE, USE_FIRESTORE_DATA } from './firebaseConfig';
 import * as F from './firestoreData';
 import { onAuthStateChanged as subscribeToAuth } from 'firebase/auth';
@@ -38,16 +38,13 @@ class FirebaseMock {
       { id: '1', nameAr: 'قصة شعر ملكية', nameEn: 'Royal Cut', price: 150 },
     ],
   };
-  private adminPasscode: string;
-
   constructor() {
-    this.adminPasscode = ((import.meta as any)?.env?.VITE_ADMIN_PASSCODE || '5500').toString();
-    // بيانات تجريبية محلية فقط عند مفتاح Demo — مع Firebase الحقيقي تعتمد على مستندات `users` في Firestore
+    // بيانات تجريبية محلية فقط عند مفتاح Demo — مع Firebase الحقيقي تعتمد على مستندات `users` و Custom Claims
     if (IS_DEMO_FIREBASE) {
-      this.seedUser('admin_id', 'Admin Luxe', 'admin@luxecuts.com', 'admin', 'Olaya Main');
-      this.seedUser('barber1_id', 'Marcus V.', 'marcus@luxecuts.com', 'barber');
-      this.seedUser('barber2_id', 'Daniel B.', 'daniel@luxecuts.com', 'barber');
-      this.seedUser('customer_test_id', 'زبون تجريبي', 'customer@luxecuts.com', 'user');
+      this.seedUser('admin_id', 'Admin Luxe', 'admin@luxecuts.com', 'branch_manager', 'Olaya Main');
+      this.seedUser('barber1_id', 'Marcus V.', 'marcus@luxecuts.com', 'barber', 'Olaya Main');
+      this.seedUser('barber2_id', 'Daniel B.', 'daniel@luxecuts.com', 'barber', 'Tahlia Branch');
+      this.seedUser('customer_test_id', 'زبون تجريبي', 'customer@luxecuts.com', 'customer');
     }
   }
 
@@ -65,15 +62,43 @@ class FirebaseMock {
     const result = await signInWithPopup(auth, googleProvider);
     const user = result.user;
 
-    // التحقق من وجود المستخدم في قاعدة البيانات
-    if (db) {
-      const userDocRef = doc(db, 'users', user.uid);
-      const userDoc = await getDoc(userDocRef);
+    // قراءة الصلاحيات الموثوقة من Custom Claims (إن وجدت)
+    let claimRole: Role | undefined;
+    let claimBranchId: string | undefined;
+    try {
+      const tokenResult = await user.getIdTokenResult();
+      const rawRole = tokenResult.claims?.role;
+      if (typeof rawRole === 'string') {
+        claimRole = rawRole as Role;
+      }
+      if (typeof tokenResult.claims?.branchId === 'string') {
+        claimBranchId = tokenResult.claims.branchId;
+      }
+    } catch (claimsErr) {
+      console.warn('Could not read auth token claims:', claimsErr);
+    }
 
-      if (userDoc.exists()) {
-        // المستخدم موجود - إرجاع بياناته الكاملة (بما فيها phone)
-        const userData = userDoc.data() as User;
-        return userData;
+    // التحقق من وجود المستخدم في قاعدة البيانات مع عزل أخطاء Firestore عن نجاح Google Auth
+    if (db) {
+      try {
+        const userDocRef = doc(db, 'users', user.uid);
+        const userDoc = await getDoc(userDocRef);
+
+        if (userDoc.exists()) {
+          const userData = userDoc.data() as User;
+          return {
+            ...userData,
+            role: claimRole ?? userData.role,
+            branchId: claimBranchId ?? userData.branchId,
+          };
+        }
+      } catch (firestoreErr: any) {
+        const err = new Error(
+          firestoreErr?.message || 'Failed to read user profile from Firestore'
+        ) as Error & { code?: string; stage?: string };
+        err.code = firestoreErr?.code || 'firestore/profile-read-failed';
+        err.stage = 'firestore_profile_read';
+        throw err;
       }
     }
 
@@ -83,7 +108,8 @@ class FirebaseMock {
       uid: user.uid,
       email: user.email || '',
       avatar: user.photoURL || `https://i.pravatar.cc/150?u=${user.uid}`,
-      role: 'user',
+      role: claimRole ?? 'customer',
+      ...(claimBranchId ? { branchId: claimBranchId } : {}),
       // نمرر اسم Google كحقل إضافي للاقتراح في فورم ProfileSetup
       googleDisplayName: user.displayName || '',
     } as any;
@@ -100,35 +126,49 @@ class FirebaseMock {
     }
   }
 
-  async verifyAdminPasscode(uid: string, passcode: string): Promise<boolean> {
-    const user = this.users.get(uid);
-    if (!user) {
-      // For Firebase-loaded privileged users not present in local mock map,
-      // still allow passcode validation.
-      return passcode.trim() === this.adminPasscode;
-    }
-    if (user.role !== 'admin' && user.role !== 'barber') return true;
-    return passcode.trim() === this.adminPasscode;
-  }
-
   onAuthStateChanged(callback: (user: Partial<User> | null) => void) {
     if (auth && db) {
       try {
         return subscribeToAuth(auth, async (firebaseUser) => {
           if (firebaseUser) {
-            const userDocRef = doc(db, 'users', firebaseUser.uid);
-            const userDoc = await getDoc(userDocRef);
-            if (userDoc.exists()) {
-              callback(userDoc.data() as User);
-            } else {
-              callback({
-                uid: firebaseUser.uid,
-                email: firebaseUser.email || '',
-                name: firebaseUser.displayName || '',
-                avatar: firebaseUser.photoURL || '',
-                role: 'user'
-              });
+            let claimRole: Role | undefined;
+            let claimBranchId: string | undefined;
+            try {
+              const tokenResult = await firebaseUser.getIdTokenResult();
+              if (typeof tokenResult.claims?.role === 'string') {
+                claimRole = tokenResult.claims.role as Role;
+              }
+              if (typeof tokenResult.claims?.branchId === 'string') {
+                claimBranchId = tokenResult.claims.branchId;
+              }
+            } catch {
+              /* ignore claims read failure */
             }
+
+            try {
+              const userDocRef = doc(db, 'users', firebaseUser.uid);
+              const userDoc = await getDoc(userDocRef);
+              if (userDoc.exists()) {
+                const data = userDoc.data() as User;
+                callback({
+                  ...data,
+                  role: claimRole ?? data.role,
+                  branchId: claimBranchId ?? data.branchId,
+                });
+                return;
+              }
+            } catch (firestoreErr) {
+              console.warn('Auth state profile read failed:', firestoreErr);
+            }
+
+            callback({
+              uid: firebaseUser.uid,
+              email: firebaseUser.email || '',
+              name: firebaseUser.displayName || '',
+              avatar: firebaseUser.photoURL || '',
+              role: claimRole ?? 'customer',
+              ...(claimBranchId ? { branchId: claimBranchId } : {}),
+            });
           } else {
             callback(null);
           }
@@ -141,40 +181,42 @@ class FirebaseMock {
   }
 
   async saveProfile(user: User) {
-    try {
-      // محاولة حفظ في Firebase Firestore إذا كان متاحاً
-      if (db) {
-        try {
-          const userDocRef = doc(db, 'users', user.uid);
-          await setDoc(userDocRef, user, { merge: true });
-          console.log('User saved to Firestore');
-        } catch (firestoreError: any) {
-          // إذا فشل الاتصال بـ Firestore (مثل عدم وجود إعدادات صحيحة)، نستخدم النظام المحلي
-          console.warn('Firestore not available, using local storage:', firestoreError.message);
-        }
+    // Never trust client-supplied privileged roles when writing to Firestore
+    if (db && USE_FIRESTORE_DATA) {
+      const userDocRef = doc(db, 'users', user.uid);
+      const existing = await getDoc(userDocRef);
+      if (existing.exists()) {
+        // Only update non-privileged profile fields
+        await updateDoc(userDocRef, {
+          name: user.name,
+          phone: user.phone,
+          ...(user.avatar ? { avatar: user.avatar } : {}),
+        });
+      } else {
+        // Strict allowlist for new customer profile creation
+        await setDoc(userDocRef, {
+          uid: user.uid,
+          name: user.name,
+          phone: user.phone,
+          email: user.email || '',
+          role: 'customer',
+          avatar: user.avatar || '',
+        });
       }
-      
-      // حفظ محلي دائماً
-      this.users.set(user.uid, user);
-      console.log('User saved locally:', user);
-      
-      // حفظ في localStorage كنسخة احتياطية
-      try {
-        if (typeof localStorage !== 'undefined') {
-          const usersArray = Array.from(this.users.values());
-          localStorage.setItem('luxe_cuts_users', JSON.stringify(usersArray));
-        }
-      } catch (e) {
-        console.warn('localStorage not available');
-      }
-      
-      return user;
-    } catch (error) {
-      console.error('خطأ في حفظ الملف الشخصي:', error);
-      // في حالة الفشل، نستخدم النظام القديم
       this.users.set(user.uid, user);
       return user;
     }
+
+    this.users.set(user.uid, user);
+    try {
+      if (typeof localStorage !== 'undefined') {
+        const usersArray = Array.from(this.users.values());
+        localStorage.setItem('luxe_cuts_users', JSON.stringify(usersArray));
+      }
+    } catch {
+      console.warn('localStorage not available');
+    }
+    return user;
   }
 
   async updateUserProfile(uid: string, updates: { name?: string; phone?: string; avatar?: string }): Promise<boolean> {
@@ -516,11 +558,15 @@ class FirebaseMock {
     }
 
     if (storage) {
+      const uid = auth?.currentUser?.uid || 'anonymous';
       const safeName = file.name.replace(/[^a-zA-Z0-9._-]/g, '_');
-      const path = `receipts/${Date.now()}_${safeName}`;
+      const path = `receipts/${uid}/${Date.now()}_${safeName}`;
       try {
         const r = ref(storage, path);
-        await uploadBytes(r, file, { contentType: file.type || 'application/octet-stream' });
+        await uploadBytes(r, file, {
+          contentType: file.type || 'application/octet-stream',
+          customMetadata: { uploadedBy: uid },
+        });
         const url = await getDownloadURL(r);
         return url;
       } catch {
@@ -532,8 +578,11 @@ class FirebaseMock {
   }
 
   // طريقة مساعدة للاختبار: الحصول على مستخدم حسب الدور
-  getTestUserByRole(role: 'admin' | 'barber' | 'user'): User | null {
+  getTestUserByRole(role: Role): User | null {
     const users = Array.from(this.users.values());
+    if (isManagerOrOwnerRole(role)) {
+      return users.find(u => isManagerOrOwnerRole(u.role)) || null;
+    }
     return users.find(u => u.role === role) || null;
   }
 

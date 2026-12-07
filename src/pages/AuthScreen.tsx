@@ -13,27 +13,24 @@ const AuthScreen: React.FC<Props> = ({ onLogin }) => {
   const isAr = language === 'ar';
   const [isLoading, setIsLoading] = useState(false);
   const [error, setError] = useState('');
-  const [pendingPrivilegedUser, setPendingPrivilegedUser] = useState<Partial<User> | null>(null);
-  const [passcode, setPasscode] = useState('');
-  const [passcodeError, setPasscodeError] = useState('');
-  const [isVerifyingPasscode, setIsVerifyingPasscode] = useState(false);
 
   const login = async () => {
     setIsLoading(true);
     setError('');
     try {
       const userData = await firebase.loginWithGoogle();
-      // إذا كان المستخدم admin أو barber يحتاج كود سري
-      if (userData.role === 'admin' || userData.role === 'barber') {
-        setPendingPrivilegedUser(userData);
-        return;
-      }
       onLogin(userData);
     } catch (err: any) {
       console.error('Login error:', err);
-      // رسائل خطأ مفهومة للمستخدم
       const code = err?.code || '';
-      if (code === 'auth/popup-closed-by-user') {
+      const stage = err?.stage || '';
+      if (stage === 'firestore_profile_read' || code === 'permission-denied') {
+        setError(
+          isAr
+            ? 'تم التحقق من حساب Google بنجاح، لكن تعذر قراءة ملفك الشخصي من قاعدة البيانات (صلاحيات غير كافية).'
+            : 'Google Sign-In succeeded, but reading your profile from the database failed (insufficient permissions).'
+        );
+      } else if (code === 'auth/popup-closed-by-user') {
         setError(isAr ? 'تم إغلاق نافذة تسجيل الدخول' : 'Sign-in popup was closed');
       } else if (code === 'auth/popup-blocked') {
         setError(isAr ? 'تم حظر النافذة المنبثقة. يرجى السماح بها في المتصفح' : 'Popup blocked. Please allow popups');
@@ -51,19 +48,6 @@ const AuthScreen: React.FC<Props> = ({ onLogin }) => {
     } finally {
       setIsLoading(false);
     }
-  };
-
-  const verifyPasscode = async () => {
-    if (!pendingPrivilegedUser?.uid) return;
-    setIsVerifyingPasscode(true);
-    setPasscodeError('');
-    const ok = await firebase.verifyAdminPasscode(pendingPrivilegedUser.uid, passcode);
-    setIsVerifyingPasscode(false);
-    if (!ok) {
-      setPasscodeError(isAr ? 'الكود السري غير صحيح' : 'Invalid passcode');
-      return;
-    }
-    onLogin(pendingPrivilegedUser);
   };
 
   return (
@@ -113,49 +97,6 @@ const AuthScreen: React.FC<Props> = ({ onLogin }) => {
             </div>
         </div>
       </div>
-
-      {/* نافذة التحقق من الكود السري للأدمن والحلاقين */}
-      {pendingPrivilegedUser && (
-        <div className="absolute inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-6 modal-overlay-enter">
-          <div className="w-full max-w-sm bg-[#111] border border-white/10 rounded-[32px] p-6 space-y-4 modal-content-enter">
-            <h3 className="text-white font-black text-xl text-center">{isAr ? 'تحقق الأدمن' : 'Admin Verification'}</h3>
-            <p className="text-gray-400 text-sm text-center">{isAr ? 'أدخل الكود السري للمتابعة إلى لوحة التحكم' : 'Enter passcode to continue'}</p>
-            <input
-              type="password"
-              value={passcode}
-              onChange={(e) => setPasscode(e.target.value)}
-              onKeyPress={(e) => {
-                if (e.key === 'Enter' && passcode && !isVerifyingPasscode) {
-                  verifyPasscode();
-                }
-              }}
-              className="w-full bg-white/5 border border-white/10 rounded-2xl px-4 py-3 text-white focus:border-primary transition-all text-center text-2xl tracking-widest"
-              placeholder="••••"
-              autoFocus
-            />
-            {passcodeError && <p className="text-red-400 text-xs text-center">{passcodeError}</p>}
-            <div className="flex gap-3">
-              <button
-                onClick={() => {
-                  setPendingPrivilegedUser(null);
-                  setPasscode('');
-                  setPasscodeError('');
-                }}
-                className="flex-1 py-3 rounded-2xl border border-white/10 text-gray-300 font-bold"
-              >
-                {isAr ? 'إلغاء' : 'Cancel'}
-              </button>
-              <button
-                onClick={verifyPasscode}
-                disabled={!passcode || isVerifyingPasscode}
-                className="flex-1 py-3 rounded-2xl bg-primary text-black font-black disabled:opacity-50"
-              >
-                {isVerifyingPasscode ? (isAr ? '...جارٍ التحقق' : 'Verifying...') : (isAr ? 'تأكيد' : 'Confirm')}
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
     </div>
   );
 };

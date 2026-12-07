@@ -101,7 +101,7 @@ const ProfileSetup: React.FC<{ initialData: any, onDone: (u: User) => void }> = 
         email: initialData.email || '',
         name: name.trim(),
         phone: formatPhoneForSubmit(),
-        role: 'user',
+        role: 'customer',
         avatar: initialData.avatar || `https://i.pravatar.cc/150?u=${initialData.uid}`
       };
 

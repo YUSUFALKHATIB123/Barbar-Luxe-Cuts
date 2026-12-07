@@ -14,7 +14,15 @@ export enum Screen {
   BookingHistory = 'BOOKING_HISTORY'
 }
 
-export type Role = 'user' | 'admin' | 'barber';
+export type Role = 'owner' | 'branch_manager' | 'barber' | 'customer' | 'admin' | 'user';
+
+export function isManagerOrOwnerRole(role?: Role | string): boolean {
+  return role === 'owner' || role === 'branch_manager' || role === 'admin';
+}
+
+export function isCustomerRole(role?: Role | string): boolean {
+  return role === 'customer' || role === 'user';
+}
 
 export interface User {
   uid: string;

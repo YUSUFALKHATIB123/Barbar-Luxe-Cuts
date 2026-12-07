@@ -1,6 +1,7 @@
 
 import React, { useState, useEffect, createContext, useContext } from 'react';
-import { Screen, User } from '../types';
+import { Screen, User, isManagerOrOwnerRole } from '../types';
+import { firebase } from '../services/FirebaseMock';
 import SplashScreen from '../pages/SplashScreen';
 import OnboardingScreen from '../pages/OnboardingScreen';
 import AuthScreen from '../pages/AuthScreen';
@@ -48,6 +49,7 @@ const App: React.FC = () => {
   };
 
   const logout = () => {
+    firebase.signOut().catch(console.error);
     setUser(null);
     setSelectedData(null);
     setCurrentScreen(Screen.Auth);
@@ -83,8 +85,8 @@ const App: React.FC = () => {
               if (u.role === 'barber') {
                 console.log('Navigating to BarberDashboard');
                 navigate(Screen.BarberDashboard);
-              } else if (u.role === 'admin') {
-                // جميع الأدمن يذهبون إلى لوحة مدير الصالة
+              } else if (isManagerOrOwnerRole(u.role)) {
+                // المالك ومدير الفرع يذهبان إلى لوحة الإدارة
                 console.log('Navigating to BranchManagerDashboard');
                 navigate(Screen.BranchManagerDashboard);
               } else {
@@ -134,7 +136,7 @@ const App: React.FC = () => {
           onBack={() => {
             if (user?.role === 'barber') {
               navigate(Screen.BarberDashboard);
-            } else if (user?.role === 'admin') {
+            } else if (isManagerOrOwnerRole(user?.role)) {
               navigate(Screen.BranchManagerDashboard);
             } else {
               navigate(Screen.Home);
@@ -144,7 +146,7 @@ const App: React.FC = () => {
           onAdmin={() => {
             if (user?.role === 'barber') {
               navigate(Screen.BarberDashboard);
-            } else if (user?.role === 'admin') {
+            } else if (isManagerOrOwnerRole(user?.role)) {
               navigate(Screen.BranchManagerDashboard);
             }
           }}
