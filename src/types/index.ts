@@ -35,14 +35,29 @@ export interface User {
   disabled?: boolean; // تعطيل حساب الحلاق من مدير الصالة
 }
 
-export type BookingStatus = 'Pending' | 'Approved' | 'Rejected';
+export type BookingStatus = 'Pending' | 'Approved' | 'Completed' | 'Rejected';
+
+export interface CancellationRequest {
+  status: 'pending_barber' | 'pending_manager' | 'approved' | 'rejected';
+  requestedAt: number;
+  requestedBy: string;
+  escalateAt: number;
+  escalatedAt?: number;
+  reason?: string;
+  respondedAt?: number;
+  respondedBy?: string;
+  decisionReason?: string;
+}
 
 export interface Booking {
   id: string;
   userId: string;
   userName: string;
-  barberId: string; // اسم الحلاق
+  barberId: string; // اسم الحلاق (legacy) أو UID
+  barberUid?: string; // Firebase Auth UID للحلاق
+  barberName?: string; // اسم الحلاق للعرض
   branchName: string;
+  branchId?: string;
   service: string;
   date: string;
   time: string;
@@ -60,6 +75,56 @@ export interface Booking {
   rating?: number;
   /** تعليق الزبون مع التقييم */
   ratingComment?: string;
+  serviceIds?: string[];
+  durationMinutes?: number;
+  startMinute?: number;
+  endMinute?: number;
+  startUtcMs?: number;
+  endUtcMs?: number;
+  paymentMethod?: 'salon' | 'transfer';
+  paymentStatus?: 'unverified' | 'verified';
+  paymentVerifiedAt?: number;
+  paymentVerifiedBy?: string;
+  refundStatus?: 'due' | 'refunded';
+  refundDueAmount?: number;
+  refundedAmount?: number;
+  refundedDate?: string;
+  refundMethod?: string;
+  refundedAt?: number;
+  holdExpiresAt?: number | null;
+  rejectionReason?: string;
+  cancellationReason?: string;
+  cancellationRequest?: CancellationRequest;
+  completedAt?: number;
+  isWalkIn?: boolean;
+  proposedReschedule?: {
+    date: string;
+    time: string;
+    startMinute: number;
+    endMinute: number;
+    proposedBy: string;
+    proposedAt: number;
+    reason?: string;
+    status: 'pending' | 'accepted' | 'declined';
+    confirmedAt?: number;
+  };
+  clientRequestId?: string;
+}
+
+export interface BarberSlotReservation {
+  bookingId: string;
+  startMinute: number;
+  endMinute: number;
+  time: string;
+  holdExpiresAt?: number | null;
+}
+
+export interface BarberDaySlotsDoc {
+  barberUid: string;
+  branchId: string;
+  date: string;
+  reservations: BarberSlotReservation[];
+  updatedAt: number;
 }
 
 export interface Branch {
@@ -69,11 +134,120 @@ export interface Branch {
   image: string;
 }
 
+export interface PublicBranch {
+  id: string;
+  branchId: string;
+  name: string;
+  nameAr?: string;
+  location: string;
+  locationAr?: string;
+  image: string;
+}
+
+export interface PublicBarberDoc {
+  uid: string;
+  displayName: string;
+  avatar?: string;
+  branchId: string;
+  branchName: string;
+  specialties?: string[];
+  bio?: string;
+  whatsapp?: string;
+  averageRating?: number;
+  ratingCount?: number;
+  isVisible: boolean;
+  updatedAt: number;
+}
+
+export interface PublicBarber {
+  id: string;
+  uid: string;
+  barberUid: string;
+  name: string;
+  role: string;
+  img: string;
+  branchId: string;
+  branchName: string;
+  whatsapp?: string;
+  rate?: string;
+  averageRating?: number;
+  ratingCount?: number;
+  locationKeywords: string[];
+}
+
+export interface BranchClosure {
+  id: string;
+  branchIds: string[];
+  date: string;
+  isFullDay: boolean;
+  startTime?: string | null;
+  endTime?: string | null;
+  startMinute?: number | null;
+  endMinute?: number | null;
+  title: string;
+  reason: string;
+  type: 'holiday' | 'exceptional';
+  createdAt: number;
+}
+
+export interface BarberBlock {
+  id: string;
+  barberUid: string;
+  customerUid: string;
+  branchId: string;
+  reason?: string;
+  createdAt: number;
+}
+
+export interface BarberReview {
+  id: string;
+  bookingId: string;
+  barberUid: string;
+  branchId: string;
+  customerDisplayName: string;
+  rating: number;
+  comment?: string;
+  service?: string;
+  createdAt: number;
+}
+
+export interface PersistentNotification {
+  id: string;
+  recipientUid: string;
+  recipientRole?: string;
+  branchId?: string;
+  bookingId?: string;
+  type: string;
+  title: string;
+  message: string;
+  status: 'sent' | 'failed' | 'dead_letter';
+  read: boolean;
+  createdAt: number;
+}
+
+export interface RefundRecord {
+  id: string;
+  bookingId: string;
+  userId: string;
+  userName: string;
+  barberUid?: string;
+  branchId: string;
+  amountDue: number;
+  amountRefunded: number;
+  status: 'due' | 'refunded';
+  reason: string;
+  refundedDate?: string;
+  refundMethod?: string;
+  refundReference?: string;
+  createdAt: number;
+}
+
 export interface BranchService {
   id: string;
   nameAr: string;
   nameEn: string;
   price: number;
+  duration?: number;
 }
 
 export interface FinancialRecord {
@@ -90,6 +264,7 @@ export interface FinancialRecord {
 
 export interface Salary {
   barberId: string;
+  barberUid?: string;
   barberName: string;
   monthlyAmount: number;
   paidDate?: string;
@@ -152,12 +327,22 @@ export type AvailabilityStatus = 'available' | 'busy' | 'unavailable';
 
 export interface BarberAvailability {
   barberId: string;
+  barberUid?: string;
+  barberName?: string;
+  branchId?: string;
   status: AvailabilityStatus;
+  unavailableFrom?: number | null;
+  unavailableUntil?: number | null;
+  returnedEarlyAt?: number | null;
+  reason?: string;
   updatedAt: number;
 }
 
 export interface WorkingHours {
   barberId: string;
+  barberUid?: string;
+  barberName?: string;
+  branchId?: string;
   days: {
     [key: string]: { // 'monday', 'tuesday', etc.
       enabled: boolean;
@@ -172,6 +357,9 @@ export interface WorkingHours {
 export interface CustomerNote {
   id: string;
   barberId: string;
+  barberUid?: string;
+  barberName?: string;
+  branchId?: string;
   userId: string;
   userName: string;
   note: string;
@@ -181,6 +369,9 @@ export interface CustomerNote {
 export interface BarberService {
   id: string;
   barberId: string;
+  barberUid?: string;
+  barberName?: string;
+  branchId?: string;
   nameAr: string;
   nameEn: string;
   price: number;
@@ -191,6 +382,9 @@ export interface BarberService {
 
 export interface BarberReport {
   barberId: string;
+  barberUid?: string;
+  barberName?: string;
+  branchId?: string;
   period: 'day' | 'week' | 'month';
   date: string;
   totalBookings: number;

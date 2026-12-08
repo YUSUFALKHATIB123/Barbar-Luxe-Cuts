@@ -4,6 +4,7 @@ import { firebase } from '../services/FirebaseMock';
 import { Booking, FinancialRecord, BranchService, User } from '../types';
 import { useApp } from '../app/App';
 import ExpenseForm from '../components/ExpenseForm';
+import { BRANCH_OPTIONS, resolveManagerBranch } from '../utils/branchIdentity';
 import BookingCountdown from '../components/BookingCountdown';
 
 const RESCHEDULE_TIME_SLOTS = [
@@ -57,6 +58,13 @@ const BranchManagerDashboard: React.FC<{ onProfile: () => void }> = ({ onProfile
   const [newServiceNameEn, setNewServiceNameEn] = useState('');
   const [newServicePrice, setNewServicePrice] = useState('');
   const [barbers, setBarbers] = useState<User[]>([]);
+  const [allUsers, setAllUsers] = useState<User[]>([]);
+  const [branchOptions, setBranchOptions] = useState<string[]>([]);
+  const [assignTargetUid, setAssignTargetUid] = useState('');
+  const [assignRole, setAssignRole] = useState<'barber' | 'branch_manager' | 'customer'>('barber');
+  const [assignBranch, setAssignBranch] = useState('');
+  const [assignSubmitting, setAssignSubmitting] = useState(false);
+  const [assignFeedback, setAssignFeedback] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
   const [showBulkNotificationModal, setShowBulkNotificationModal] = useState(false);
   const [bulkNotificationTitle, setBulkNotificationTitle] = useState('');
   const [bulkNotificationMessage, setBulkNotificationMessage] = useState('');
@@ -64,8 +72,37 @@ const BranchManagerDashboard: React.FC<{ onProfile: () => void }> = ({ onProfile
   const [bulkNotifications, setBulkNotifications] = useState<any[]>([]);
   const [allCoupons, setAllCoupons] = useState<any[]>([]);
 
-  const branchId = user?.branchId || 'Olaya Main';
-  const BRANCH_OPTIONS = ['Olaya Main', 'Tahlia Branch', 'Nakheel Mall'];
+  const isOwner = user?.role === 'owner';
+  const [selectedOwnerBranch, setSelectedOwnerBranch] = useState<string>('');
+  const branchId = resolveManagerBranch(user, selectedOwnerBranch);
+
+  // Load live branches dynamically from Firestore instead of hardcoded BRANCH_OPTIONS
+  useEffect(() => {
+    let active = true;
+    firebase
+      .getPublicBranches()
+      .then((list) => {
+        if (!active) return;
+        const ids = list.map((b) => b.branchId).filter(Boolean);
+        const resolved = ids.length > 0 ? ids : [...BRANCH_OPTIONS];
+        setBranchOptions(resolved);
+        if (isOwner && !selectedOwnerBranch && resolved.length > 0) {
+          setSelectedOwnerBranch(resolved[0]);
+        }
+        if (!assignBranch && resolved.length > 0) {
+          setAssignBranch(resolved[0]);
+        }
+      })
+      .catch((err) => {
+        if (!active) return;
+        console.error('Failed to load live branches:', err);
+        setBranchOptions([...BRANCH_OPTIONS]);
+        if (isOwner && !selectedOwnerBranch) setSelectedOwnerBranch(BRANCH_OPTIONS[0]);
+      });
+    return () => {
+      active = false;
+    };
+  }, [isOwner]);
 
   const adminRescheduleDates = useMemo(() => {
     const arr: { iso: string; label: string }[] = [];
@@ -83,8 +120,8 @@ const BranchManagerDashboard: React.FC<{ onProfile: () => void }> = ({ onProfile
   }, [language, t]);
 
   const load = async () => {
-    const allBookings = await firebase.getBookings();
-    const branchBookings = allBookings.filter(b => b.branchName === branchId);
+    if (!branchId) return;
+    const branchBookings = await firebase.getBookings(undefined, undefined, branchId);
     setBookings([...branchBookings].reverse());
 
     const records = await firebase.getFinancialRecords(branchId);
@@ -99,8 +136,15 @@ const BranchManagerDashboard: React.FC<{ onProfile: () => void }> = ({ onProfile
     const services = await firebase.getBranchServices(branchId);
     setBranchServices(services);
 
-    const barberList = await firebase.getBarbers();
+    const barberList = user?.role === 'owner'
+      ? await firebase.getBarbers()
+      : await firebase.getBarbers(branchId);
     setBarbers(barberList);
+
+    if (user?.role === 'owner') {
+      const usersList = await firebase.getAllUsers().catch(() => []);
+      setAllUsers(usersList);
+    }
 
     const notifications = await firebase.getBulkNotifications(branchId);
     setBulkNotifications(notifications);
@@ -158,14 +202,43 @@ const BranchManagerDashboard: React.FC<{ onProfile: () => void }> = ({ onProfile
 
   return (
     <div className="h-full bg-[#050505] flex flex-col animate-in fade-in duration-500 overflow-hidden">
-      <header className="px-8 pt-16 pb-6 border-b border-white/5 flex justify-between items-center bg-black/40 backdrop-blur-xl">
-        <h1 className="text-xl font-black text-primary uppercase tracking-widest">
-          {t('branch_manager')}
-        </h1>
-        <button onClick={onProfile} className="w-10 h-10 rounded-full bg-white/5 flex items-center justify-center border border-white/10">
+      <header className="px-8 pt-16 pb-6 border-b border-white/5 flex justify-between items-center gap-3 bg-black/40 backdrop-blur-xl">
+        <div className="min-w-0">
+          <h1 className="text-xl font-black text-primary uppercase tracking-widest truncate">
+            {isOwner ? (language === 'ar' ? 'لوحة المالك' : 'Owner Panel') : t('branch_manager')}
+          </h1>
+          {isOwner ? (
+            <select
+              aria-label={language === 'ar' ? 'اختر الفرع' : 'Select Branch'}
+              value={branchId || branchOptions[0] || ''}
+              onChange={(e) => setSelectedOwnerBranch(e.target.value)}
+              className="mt-2 bg-white/10 border border-white/15 rounded-xl px-3 py-1.5 text-xs font-bold text-white"
+            >
+              {branchOptions.map((b) => (
+                <option key={b} value={b} className="bg-[#111] text-white">
+                  {b}
+                </option>
+              ))}
+            </select>
+          ) : branchId ? (
+            <p className="text-[11px] text-gray-400 font-bold mt-1">{branchId}</p>
+          ) : null}
+        </div>
+        <button onClick={onProfile} className="w-10 h-10 rounded-full bg-white/5 flex items-center justify-center border border-white/10 flex-shrink-0">
           <span className="material-icons-round text-white">settings</span>
         </button>
       </header>
+
+      {!branchId && (
+        <div className="mx-6 mt-6 p-6 bg-red-500/10 border border-red-500/30 rounded-3xl text-center space-y-2">
+          <span className="material-icons-round text-red-400 text-3xl">error_outline</span>
+          <p className="text-red-300 font-bold text-sm">
+            {language === 'ar'
+              ? 'لم يتم تعيين فرع لحساب المدير بعد. يرجى التواصل مع مالك الصالون.'
+              : 'No branch is assigned to this manager account yet. Please contact the salon owner.'}
+          </p>
+        </div>
+      )}
 
       {/* التبويبات */}
       <div className="flex border-b border-white/5 px-6 overflow-x-auto hide-scrollbar" style={{ scrollBehavior: 'smooth', WebkitOverflowScrolling: 'touch' }}>
@@ -397,41 +470,31 @@ const BranchManagerDashboard: React.FC<{ onProfile: () => void }> = ({ onProfile
               </div>
             </section>
 
-            {/* تقرير الإيرادات — تصدير وطباعة */}
+            {/* تقرير الإيرادات — تصدير CSV وطباعة */}
             <div className="flex gap-2 flex-wrap">
               <button
                 type="button"
                 onClick={async () => {
-                  const reportData = await firebase.exportFinancialReport(branchId, 'pdf', 'month');
-                  const blob = new Blob([reportData], { type: 'application/json' });
+                  const csvData = await firebase.exportFinancialReport(branchId, 'csv', 'month');
+                  const blob = new Blob([csvData], { type: 'text/csv;charset=utf-8;' });
                   const url = URL.createObjectURL(blob);
                   const a = document.createElement('a');
                   a.href = url;
-                  a.download = `financial-report-${branchId}-${new Date().toISOString().slice(0, 10)}.json`;
+                  a.download = `financial-report-${branchId}-${new Date().toISOString().slice(0, 10)}.csv`;
                   a.click();
                   URL.revokeObjectURL(url);
-                  alert(language === 'ar' ? 'تم تصدير التقرير' : 'Report exported');
+                  alert(language === 'ar' ? 'تم تصدير التقرير بصيغة CSV' : 'CSV report exported');
                 }}
                 className="px-4 py-2 rounded-xl bg-primary text-black text-[10px] font-black uppercase"
               >
-                {language === 'ar' ? 'تصدير PDF' : 'Export PDF'}
+                {language === 'ar' ? 'تصدير CSV' : 'Export CSV'}
               </button>
               <button
                 type="button"
-                onClick={async () => {
-                  const reportData = await firebase.exportFinancialReport(branchId, 'excel', 'month');
-                  const blob = new Blob([reportData], { type: 'application/json' });
-                  const url = URL.createObjectURL(blob);
-                  const a = document.createElement('a');
-                  a.href = url;
-                  a.download = `financial-report-${branchId}-${new Date().toISOString().slice(0, 10)}.json`;
-                  a.click();
-                  URL.revokeObjectURL(url);
-                  alert(language === 'ar' ? 'تم تصدير التقرير' : 'Report exported');
-                }}
+                onClick={() => window.print()}
                 className="px-4 py-2 rounded-xl border border-primary/30 text-primary text-[10px] font-black uppercase"
               >
-                {language === 'ar' ? 'تصدير Excel' : 'Export Excel'}
+                {language === 'ar' ? 'طباعة / PDF' : 'Print / PDF'}
               </button>
               <button
                 type="button"
@@ -573,6 +636,87 @@ const BranchManagerDashboard: React.FC<{ onProfile: () => void }> = ({ onProfile
                 {language === 'ar' ? 'الرواتب' : 'Salaries'}
               </button>
             </div>
+
+            {isOwner && (
+              <div className="bg-[#0D0D0D] border border-primary/20 rounded-2xl p-5 space-y-3">
+                <h3 className="text-primary font-black text-xs uppercase tracking-widest">
+                  {language === 'ar' ? 'تعيين دور موظف / إضافة حلاق (للمالك فقط)' : 'Assign Staff Role / Add Barber (Owner Only)'}
+                </h3>
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                  <select
+                    value={assignTargetUid}
+                    onChange={(e) => setAssignTargetUid(e.target.value)}
+                    className="bg-white/5 border border-white/10 rounded-xl px-3 py-2 text-white text-xs"
+                  >
+                    <option value="" className="bg-[#111]">
+                      {language === 'ar' ? '— اختر مستخدماً —' : '— Select User —'}
+                    </option>
+                    {allUsers
+                      .filter((u) => u.uid !== user?.uid)
+                      .map((u) => (
+                        <option key={u.uid} value={u.uid} className="bg-[#111]">
+                          {u.name || u.email} ({u.role}{u.branchId ? ` · ${u.branchId}` : ''})
+                        </option>
+                      ))}
+                  </select>
+                  <select
+                    value={assignRole}
+                    onChange={(e) => setAssignRole(e.target.value as 'barber' | 'branch_manager' | 'customer')}
+                    className="bg-white/5 border border-white/10 rounded-xl px-3 py-2 text-white text-xs"
+                  >
+                    <option value="barber" className="bg-[#111]">{language === 'ar' ? 'حلاق (barber)' : 'Barber'}</option>
+                    <option value="branch_manager" className="bg-[#111]">{language === 'ar' ? 'مدير فرع (branch_manager)' : 'Branch Manager'}</option>
+                    <option value="customer" className="bg-[#111]">{language === 'ar' ? 'زبون (customer)' : 'Customer'}</option>
+                  </select>
+                  <select
+                    value={assignBranch || branchId}
+                    onChange={(e) => setAssignBranch(e.target.value)}
+                    disabled={assignRole === 'customer'}
+                    className="bg-white/5 border border-white/10 rounded-xl px-3 py-2 text-white text-xs disabled:opacity-40"
+                  >
+                    {branchOptions.map((b) => (
+                      <option key={b} value={b} className="bg-[#111]">{b}</option>
+                    ))}
+                  </select>
+                </div>
+                {assignFeedback && (
+                  <p className={`text-xs font-bold ${assignFeedback.type === 'ok' ? 'text-green-400' : 'text-red-400'}`}>
+                    {assignFeedback.text}
+                  </p>
+                )}
+                <button
+                  type="button"
+                  disabled={!assignTargetUid || assignSubmitting || (assignRole !== 'customer' && !(assignBranch || branchId))}
+                  onClick={async () => {
+                    setAssignSubmitting(true);
+                    setAssignFeedback(null);
+                    const targetBranch = assignRole === 'customer' ? null : (assignBranch || branchId);
+                    const res = await firebase.setUserRole(assignTargetUid, assignRole, targetBranch);
+                    setAssignSubmitting(false);
+                    if (res.ok) {
+                      setAssignFeedback({
+                        type: 'ok',
+                        text: language === 'ar'
+                          ? 'تم تعيين الدور والفرع بنجاح عبر setUserRole.'
+                          : 'Role and branch assigned successfully via setUserRole.',
+                      });
+                      setAssignTargetUid('');
+                      load();
+                    } else {
+                      setAssignFeedback({
+                        type: 'err',
+                        text: res.error || (language === 'ar' ? 'تعذر تعيين الدور' : 'Failed to assign role'),
+                      });
+                    }
+                  }}
+                  className="w-full py-2.5 rounded-xl bg-primary text-black font-black text-xs uppercase disabled:opacity-50"
+                >
+                  {assignSubmitting
+                    ? (language === 'ar' ? 'جاري التعيين...' : 'Assigning...')
+                    : (language === 'ar' ? 'تأكيد تعيين الدور' : 'Assign Role')}
+                </button>
+              </div>
+            )}
             <div className="space-y-3">
               {barbers.map((barber) => {
                 const salary = financialRecords.find(r => r.type === 'expense' && r.category === 'salary' && r.barberId === barber.uid);
@@ -589,19 +733,31 @@ const BranchManagerDashboard: React.FC<{ onProfile: () => void }> = ({ onProfile
                         )}
                       </div>
                       <div className="flex items-center gap-2">
-                        <select
-                          value={barber.branchId || ''}
-                          onChange={async (e) => {
-                            await firebase.updateBarber(barber.uid, { branchId: e.target.value || undefined });
-                            load();
-                          }}
-                          className="bg-white/5 border border-white/10 rounded-xl px-3 py-2 text-white text-[10px]"
-                        >
-                          <option value="">— {t('link_branch')} —</option>
-                          {BRANCH_OPTIONS.map((b) => (
-                            <option key={b} value={b}>{b}</option>
-                          ))}
-                        </select>
+                        {isOwner ? (
+                          <select
+                            value={barber.branchId || ''}
+                            onChange={async (e) => {
+                              const nextBranch = e.target.value;
+                              if (!nextBranch) return;
+                              try {
+                                await firebase.updateBarber(barber.uid, { branchId: nextBranch });
+                                load();
+                              } catch (err: any) {
+                                alert(err?.message || 'Failed to reassign barber branch');
+                              }
+                            }}
+                            className="bg-white/5 border border-white/10 rounded-xl px-3 py-2 text-white text-[10px]"
+                          >
+                            <option value="" className="bg-[#111]">— {t('link_branch')} —</option>
+                            {branchOptions.map((b) => (
+                              <option key={b} value={b} className="bg-[#111]">{b}</option>
+                            ))}
+                          </select>
+                        ) : (
+                          <span className="px-3 py-2 rounded-xl bg-white/5 border border-white/10 text-gray-300 text-[10px] font-bold">
+                            {barber.branchId || branchId}
+                          </span>
+                        )}
                         <button
                           type="button"
                           onClick={async () => {
@@ -772,25 +928,37 @@ const BranchManagerDashboard: React.FC<{ onProfile: () => void }> = ({ onProfile
 
         {activeTab === 'settings' && (
           <section className="space-y-6">
-            <h2 className="text-primary font-black text-sm uppercase tracking-widest">{language === 'ar' ? 'إعدادات الفرع' : 'Branch Settings'}</h2>
+            <h2 className="text-primary font-black text-sm uppercase tracking-widest">{language === 'ar' ? 'إعدادات الفرع وساعات العمل' : 'Branch Settings & Hours'}</h2>
             <div className="bg-[#0D0D0D] border border-white/10 rounded-2xl p-6 space-y-4">
-              <div>
-                <label className="text-white/80 text-xs mb-2 block">{language === 'ar' ? 'اسم الفرع' : 'Branch Name'}</label>
-                <input
-                  type="text"
-                  className="w-full bg-white/5 border border-white/10 rounded-xl px-4 py-2 text-white"
-                  placeholder={branchId}
-                />
-              </div>
-              <div>
-                <label className="text-white/80 text-xs mb-2 block">{language === 'ar' ? 'الموقع' : 'Location'}</label>
-                <input
-                  type="text"
-                  className="w-full bg-white/5 border border-white/10 rounded-xl px-4 py-2 text-white"
-                  placeholder={language === 'ar' ? 'الموقع' : 'Location'}
-                />
-              </div>
-              <button className="w-full py-3 bg-primary text-black font-black rounded-xl uppercase">
+              <p className="text-amber-400/90 text-xs font-bold">
+                {language === 'ar'
+                  ? 'المنطقة الزمنية: Europe/Istanbul — يوم الأحد عطلة أسبوعية ثابتة.'
+                  : 'Timezone: Europe/Istanbul — Sunday is a fixed weekly closure.'}
+              </p>
+              <button
+                type="button"
+                onClick={async () => {
+                  const existing = await firebase.getBranchSettings(branchId);
+                  const ok = await firebase.updateBranchSettings(branchId, {
+                    name: existing?.name || branchId,
+                    location: existing?.location || '',
+                    operatingHours: {
+                      monday: { start: '09:00', end: '22:00', closed: false },
+                      tuesday: { start: '09:00', end: '22:00', closed: false },
+                      wednesday: { start: '09:00', end: '22:00', closed: false },
+                      thursday: { start: '09:00', end: '22:00', closed: false },
+                      friday: { start: '09:00', end: '22:00', closed: false },
+                      saturday: { start: '09:00', end: '22:00', closed: false },
+                      sunday: { start: '00:00', end: '00:00', closed: true },
+                      ...(existing?.operatingHours || {}),
+                    },
+                  });
+                  alert(ok
+                    ? (language === 'ar' ? 'تم حفظ إعدادات الفرع بنجاح' : 'Branch settings saved')
+                    : (language === 'ar' ? 'تعذر حفظ الإعدادات' : 'Failed to save settings'));
+                }}
+                className="w-full py-3 bg-primary text-black font-black rounded-xl uppercase"
+              >
                 {language === 'ar' ? 'حفظ التغييرات' : 'Save Changes'}
               </button>
             </div>

@@ -38,15 +38,11 @@ service firebase.storage {
       allow delete: if isOwner();
     }
 
-    // Legacy receipts path: preserve read for staff/uploader, prevent overwrite/delete
+    // Legacy receipts path: preserve read for staff/uploader, block any new create/update/delete
     match /receipts/{fileName} {
       allow read: if isStaff()
-        || (isSignedIn() && resource.metadata != null && resource.metadata.uploadedBy == request.auth.uid);
-      allow create: if isSignedIn()
-        && request.resource.size < 10 * 1024 * 1024
-        && (request.resource.contentType.matches('image/.*')
-          || request.resource.contentType == 'application/pdf');
-      allow update, delete: if false;
+        || (isSignedIn() && resource.metadata != null && ('uploadedBy' in resource.metadata) && resource.metadata.uploadedBy == request.auth.uid);
+      allow create, update, delete: if false;
     }
 
     // Deny everything else

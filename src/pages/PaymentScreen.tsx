@@ -1,44 +1,73 @@
 
-import React, { useState } from 'react';
+import React, { useState, useRef } from 'react';
 import { firebase } from '../services/FirebaseMock';
 import { useApp } from '../app/App';
+import { buildValidatedBookingPayload } from '../utils/branchIdentity';
 
 const PaymentScreen: React.FC<{ booking: any, onBack: () => void, onDone: (createdBooking?: any) => void }> = ({ booking, onBack, onDone }) => {
-  const { user, t } = useApp();
+  const { user, language, t } = useApp();
+  const isAr = language === 'ar';
   const [isUploading, setIsUploading] = useState(false);
   const [paymentType, setPaymentType] = useState<'transfer' | 'salon'>('salon');
   const [file, setFile] = useState<File | null>(null);
+  const [error, setError] = useState<string>('');
+  const clientRequestIdRef = useRef<string>(`req_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`);
 
   const handleSubmit = async () => {
+    if (isUploading) return;
+    setError('');
     if (paymentType === 'transfer' && !file) {
-        alert("يرجى رفع إيصال التحويل أولاً");
-        return;
+      setError(isAr ? 'يرجى رفع إيصال التحويل أولاً' : 'Please upload the transfer receipt first');
+      return;
     }
 
     setIsUploading(true);
     try {
-      let url = "";
+      let url = '';
       if (paymentType === 'transfer' && file) {
-          url = await firebase.compressAndUploadReceipt(file);
+        url = await firebase.compressAndUploadReceipt(file);
       }
-      
-      // Fix: Added missing properties required by the Booking interface
-      const createdBooking = {
-        id: Math.random().toString(36).substr(2, 9),
-        userId: user!.uid,
+
+      const payload = buildValidatedBookingPayload({
+        userId: user?.uid,
         userName: user?.name || 'Guest',
-        barberId: booking.barber.name,
-        branchName: booking.barber.branchName || '',
-        service: booking.service,
-        date: booking.date,
-        time: booking.time,
-        status: 'Pending' as const,
+        barber: booking?.barber,
+        service: booking?.service,
+        date: booking?.date,
+        time: booking?.time,
+        amount: booking?.amount,
         receiptUrl: url,
-        amount: booking.amount,
-        createdAt: Date.now()
-      };
-      await firebase.createBooking(createdBooking);
-      onDone(createdBooking);
+      });
+
+      const confirmedBooking = await firebase.createBooking({
+        ...payload,
+        serviceIds: Array.isArray(booking?.serviceIds) ? booking.serviceIds : [],
+        durationMinutes: booking?.durationMinutes,
+        paymentMethod: paymentType,
+        clientRequestId: clientRequestIdRef.current,
+      });
+      onDone(confirmedBooking);
+    } catch (err: any) {
+      console.error('Booking creation failed:', err);
+      const code = err?.code || '';
+      const msg = err?.message || '';
+      if (msg.includes('SLOT_TAKEN') || code === 'functions/already-exists') {
+        setError(t('slot_taken'));
+      } else if (msg.includes('PAST_BOOKING')) {
+        setError(isAr ? 'لا يمكن الحجز في وقت ماضٍ. يرجى اختيار موعد آخر.' : 'Cannot book a past time slot. Please choose another time.');
+      } else if (msg.includes('BARBER_UNAVAILABLE') || msg.includes('INVALID_BARBER')) {
+        setError(isAr ? 'هذا الحلاق غير متاح حالياً.' : 'This barber is currently unavailable.');
+      } else if (msg.includes('INVALID_SERVICE')) {
+        setError(isAr ? 'الخدمة المختارة غير صالحة. يرجى إعادة الاختيار.' : 'Selected service is invalid. Please re-select.');
+      } else if (msg === 'INVALID_BRANCH' || msg.includes('BRANCH_MISMATCH')) {
+        setError(isAr ? 'تعذر تحديد الفرع الخاص بالحلاق. يرجى إعادة اختيار الحلاق.' : 'Could not determine the barber branch. Please re-select the barber.');
+      } else if (msg === 'INVALID_USER_ID' || code === 'functions/unauthenticated') {
+        setError(isAr ? 'يرجى تسجيل الدخول لإتمام الحجز.' : 'Please sign in to complete your booking.');
+      } else if (code === 'permission-denied' || code === 'functions/permission-denied') {
+        setError(isAr ? 'لا توجد صلاحية كافية لإتمام الحجز (permission-denied).' : 'Insufficient permissions to create booking (permission-denied).');
+      } else {
+        setError(isAr ? `تعذر إتمام الحجز: ${msg || code}` : `Booking failed: ${msg || code}`);
+      }
     } finally {
       setIsUploading(false);
     }
@@ -109,7 +138,7 @@ const PaymentScreen: React.FC<{ booking: any, onBack: () => void, onDone: (creat
             </div>
             
             <label className={`w-full h-32 border-2 border-dashed rounded-3xl flex flex-col items-center justify-center cursor-pointer transition-all ${file ? 'border-primary bg-primary/5' : 'border-white/10 hover:border-white/20'}`}>
-                <input type="file" className="hidden" onChange={(e) => setFile(e.target.files?.[0] || null)} />
+                <input type="file" accept="image/*,application/pdf" className="hidden" onChange={(e) => setFile(e.target.files?.[0] || null)} />
                 {file ? (
                     <div className="flex items-center gap-2 text-primary">
                         <span className="material-icons-round">description</span>
@@ -126,6 +155,11 @@ const PaymentScreen: React.FC<{ booking: any, onBack: () => void, onDone: (creat
       )}
 
       <div className="mt-auto pb-10 flex flex-col gap-6">
+        {error && (
+          <div className="bg-red-500/10 border border-red-500/30 text-red-400 p-4 rounded-2xl text-xs font-bold text-center">
+            {error}
+          </div>
+        )}
         <div className="flex justify-between items-center px-4">
             <span className="text-gray-500 font-bold text-xs uppercase">{t('final_amount')}</span>
             <span className="text-white text-3xl font-black">{booking.amount} {t('currency')}</span>

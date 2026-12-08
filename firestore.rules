@@ -7,6 +7,13 @@ service cloud.firestore {
       return request.auth != null;
     }
 
+    function isActiveUser() {
+      return isSignedIn()
+        && (!exists(/databases/$(database)/documents/users/$(request.auth.uid))
+          || !('disabled' in get(/databases/$(database)/documents/users/$(request.auth.uid)).data)
+          || get(/databases/$(database)/documents/users/$(request.auth.uid)).data.disabled != true);
+    }
+
     function authRole() {
       return ('role' in request.auth.token) ? request.auth.token.role : null;
     }
@@ -16,27 +23,23 @@ service cloud.firestore {
     }
 
     function isOwner() {
-      return isSignedIn() && authRole() == 'owner';
+      return isActiveUser() && authRole() == 'owner';
     }
 
     function isBranchManager(branchId) {
-      return isSignedIn()
+      return isActiveUser()
         && (authRole() == 'branch_manager' || authRole() == 'admin')
         && authBranch() == branchId;
     }
 
     function isBarber(branchId) {
-      return isSignedIn()
+      return isActiveUser()
         && authRole() == 'barber'
         && authBranch() == branchId;
     }
 
     function isAnyBarber() {
-      return isSignedIn() && authRole() == 'barber';
-    }
-
-    function isAnyBranchManager() {
-      return isSignedIn() && (authRole() == 'branch_manager' || authRole() == 'admin');
+      return isActiveUser() && authRole() == 'barber';
     }
 
     function isManagerForBranch(branchId) {
@@ -47,18 +50,20 @@ service cloud.firestore {
       return isOwner() || isBranchManager(branchId) || isBarber(branchId);
     }
 
-    // 1. Users collection
+    function isBarberSelf(data) {
+      return isAnyBarber()
+        && ((('barberUid' in data) && data.barberUid == request.auth.uid)
+          || (('barberId' in data) && data.barberId == request.auth.uid));
+    }
+
+    // 1. Users collection (private staff & customer account documents)
     match /users/{userId} {
-      // Users can read their own profile; owner reads all; branch managers read their branch;
-      // signed-in customers can read active barber profiles for booking discovery.
       allow get: if isOwner()
         || (isSignedIn() && request.auth.uid == userId)
-        || (resource.data.branchId != null && isBranchManager(resource.data.branchId))
-        || (isSignedIn() && resource.data.role == 'barber' && resource.data.disabled != true);
+        || (('branchId' in resource.data) && resource.data.branchId != null && isBranchManager(resource.data.branchId));
 
       allow list: if isOwner()
-        || (isSignedIn() && resource.data.role == 'barber' && resource.data.disabled != true)
-        || (resource.data.branchId != null && isBranchManager(resource.data.branchId));
+        || (('branchId' in resource.data) && resource.data.branchId != null && isBranchManager(resource.data.branchId));
 
       // New customer self-registration: strict field allowlist, cannot self-assign privileged roles.
       allow create: if isOwner()
@@ -75,80 +80,134 @@ service cloud.firestore {
           && request.resource.data.phone.size() <= 20
           && request.resource.data.email is string);
 
-      // Users can only update their own non-privileged profile fields.
+      // Active users can only update their own non-privileged profile fields (with strict type/length validation).
       allow update: if isOwner()
-        || (isSignedIn()
+        || (isActiveUser()
           && request.auth.uid == userId
           && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['name', 'phone', 'avatar'])
           && request.resource.data.uid == resource.data.uid
-          && request.resource.data.role == resource.data.role)
-        || (resource.data.branchId != null
+          && request.resource.data.role == resource.data.role
+          && (!('name' in request.resource.data) || (request.resource.data.name is string && request.resource.data.name.size() > 0 && request.resource.data.name.size() <= 100))
+          && (!('phone' in request.resource.data) || (request.resource.data.phone is string && request.resource.data.phone.size() > 0 && request.resource.data.phone.size() <= 20))
+          && (!('avatar' in request.resource.data) || (request.resource.data.avatar is string && request.resource.data.avatar.size() <= 2048)))
+        || (('branchId' in resource.data)
+          && resource.data.branchId != null
           && isBranchManager(resource.data.branchId)
           && resource.data.role == 'barber'
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['disabled', 'name', 'phone', 'avatar'])
           && request.resource.data.role == resource.data.role
+          && request.resource.data.branchId == resource.data.branchId
+          && (!('disabled' in request.resource.data) || request.resource.data.disabled is bool)
+          && (!('name' in request.resource.data) || (request.resource.data.name is string && request.resource.data.name.size() > 0 && request.resource.data.name.size() <= 100))
+          && (!('phone' in request.resource.data) || (request.resource.data.phone is string && request.resource.data.phone.size() > 0 && request.resource.data.phone.size() <= 20))
+          && (!('avatar' in request.resource.data) || (request.resource.data.avatar is string && request.resource.data.avatar.size() <= 2048)));
+
+      allow delete: if isOwner();
+    }
+
+    // 1b. Public barbers projection (strictly customer-safe fields only; no email/phone/role/salary)
+    match /publicBarbers/{barberUid} {
+      allow get, list: if isOwner()
+        || (isActiveUser() && resource.data.isVisible == true)
+        || (('branchId' in resource.data) && resource.data.branchId != null && isBranchManager(resource.data.branchId));
+
+      allow create: if request.resource.data.keys().hasOnly([
+            'uid', 'displayName', 'avatar', 'branchId', 'branchName',
+            'specialties', 'bio', 'whatsapp', 'isVisible', 'updatedAt'
+          ])
+        && request.resource.data.uid == barberUid
+        && request.resource.data.displayName is string
+        && request.resource.data.branchId is string
+        && request.resource.data.branchName is string
+        && request.resource.data.isVisible is bool
+        && (isOwner() || isBranchManager(request.resource.data.branchId));
+
+      allow update: if isOwner()
+        || (request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+            'displayName', 'avatar', 'branchName', 'specialties', 'bio', 'whatsapp', 'isVisible', 'updatedAt'
+          ])
+          && request.resource.data.uid == barberUid
+          && request.resource.data.isVisible is bool
+          && ('branchId' in resource.data)
+          && isBranchManager(resource.data.branchId)
           && request.resource.data.branchId == resource.data.branchId);
 
       allow delete: if isOwner();
     }
 
+    // 1c. Public non-PII slot occupancy projection (written ONLY by trusted Cloud Functions)
+    match /barberSlots/{slotDocId} {
+      allow read: if isActiveUser();
+      allow write: if false;
+    }
+
     // 2. Bookings collection (branchName holds the branch identifier in existing schema)
+    // All mutations go through trusted Cloud Functions (`createBooking`, `createStaffBooking`,
+    // `updateBookingStatus`, `rescheduleBooking`, `cancelBooking`, `requestBookingCancellation`,
+    // `respondToCancellationRequest`, `submitBookingReview`).
+    // Barbers may only read their own assigned bookings (never peer barbers' bookings/PII).
     match /bookings/{bookingId} {
-      allow read: if isOwner()
-        || (isSignedIn() && resource.data.userId == request.auth.uid)
-        || isStaffForBranch(resource.data.branchName);
+      allow get: if isOwner()
+        || (isActiveUser() && resource.data.userId == request.auth.uid)
+        || isBranchManager(resource.data.branchName)
+        || (isBarber(resource.data.branchName)
+          && (isBarberSelf(resource.data)
+            || (!('barberUid' in resource.data)
+              && exists(/databases/$(database)/documents/users/$(request.auth.uid))
+              && resource.data.barberId == get(/databases/$(database)/documents/users/$(request.auth.uid)).data.name)));
 
-      allow create: if isOwner()
-        || (isSignedIn()
-          && request.resource.data.userId == request.auth.uid
-          && request.resource.data.status == 'Pending'
-          && request.resource.data.amount is number
-          && request.resource.data.amount >= 0)
-        || isStaffForBranch(request.resource.data.branchName);
+      allow list: if isOwner()
+        || (isActiveUser() && resource.data.userId == request.auth.uid)
+        || isBranchManager(resource.data.branchName)
+        || (isBarber(resource.data.branchName) && isBarberSelf(resource.data));
 
-      allow update: if isOwner()
-        || (isStaffForBranch(resource.data.branchName)
-          && request.resource.data.branchName == resource.data.branchName)
-        || (isSignedIn()
-          && resource.data.userId == request.auth.uid
-          && request.resource.data.diff(resource.data).affectedKeys()
-              .hasOnly(['rating', 'ratingComment', 'date', 'time', 'rescheduleCount']));
-
+      allow create: if isOwner();
+      allow update: if isOwner();
       allow delete: if isOwner();
     }
 
-    // 3. Favorites collection
+    // 3. Favorites collection (strict ownership on create AND update)
     match /favorites/{favId} {
-      allow read, delete: if isSignedIn() && resource.data.userId == request.auth.uid;
-      allow create, update: if isSignedIn() && request.resource.data.userId == request.auth.uid;
+      allow read, delete: if isActiveUser() && resource.data.userId == request.auth.uid;
+      allow create: if isActiveUser() && request.resource.data.userId == request.auth.uid;
+      allow update: if isActiveUser()
+        && resource.data.userId == request.auth.uid
+        && request.resource.data.userId == request.auth.uid;
     }
 
-    // 4. Coupons collection
+    // 4. Coupons collection (redemption/usedCount increment is strictly server-side in createBooking)
     match /coupons/{couponId} {
-      allow read: if isSignedIn();
+      allow read: if isActiveUser();
       allow create: if isOwner()
-        || (request.resource.data.branchId != null && isBranchManager(request.resource.data.branchId));
+        || (('branchId' in request.resource.data) && request.resource.data.branchId != null && isBranchManager(request.resource.data.branchId));
       allow update: if isOwner()
-        || (resource.data.branchId != null && isBranchManager(resource.data.branchId))
-        || (isSignedIn()
-          && resource.data.isActive == true
-          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['usedCount'])
-          && request.resource.data.usedCount == resource.data.usedCount + 1);
+        || (('branchId' in resource.data)
+          && resource.data.branchId != null
+          && isBranchManager(resource.data.branchId)
+          && ('branchId' in request.resource.data)
+          && request.resource.data.branchId == resource.data.branchId);
       allow delete: if isOwner()
-        || (resource.data.branchId != null && isBranchManager(resource.data.branchId));
+        || (('branchId' in resource.data) && resource.data.branchId != null && isBranchManager(resource.data.branchId));
     }
 
     // 5. Financial records (sensitive, branch-scoped)
     match /financialRecords/{recordId} {
       allow read: if isOwner()
-        || (resource.data.branchId != null && isBranchManager(resource.data.branchId));
-      allow create, update: if isOwner()
-        || (request.resource.data.branchId != null && isBranchManager(request.resource.data.branchId));
+        || (('branchId' in resource.data) && resource.data.branchId != null && isBranchManager(resource.data.branchId));
+      allow create: if isOwner()
+        || (('branchId' in request.resource.data) && request.resource.data.branchId != null && isBranchManager(request.resource.data.branchId));
+      allow update: if isOwner()
+        || (('branchId' in resource.data)
+          && resource.data.branchId != null
+          && isBranchManager(resource.data.branchId)
+          && ('branchId' in request.resource.data)
+          && request.resource.data.branchId == resource.data.branchId);
       allow delete: if isOwner();
     }
 
     // 6. Branch catalog (services per branch)
     match /branchCatalog/{branchId} {
-      allow read: if isSignedIn();
+      allow read: if isActiveUser();
       allow write: if isManagerForBranch(branchId);
     }
 
@@ -156,89 +215,187 @@ service cloud.firestore {
     match /salaries/{salaryId} {
       allow read: if isOwner()
         || isBranchManager(resource.data.branchId)
-        || (isBarber(resource.data.branchId) && resource.data.barberId == request.auth.uid);
-      allow create, update: if isOwner() || isBranchManager(request.resource.data.branchId);
-      allow delete: if isOwner();
-    }
-
-    // 8. Referrals (user-scoped)
-    match /referrals/{userId} {
-      allow read: if isOwner() || (isSignedIn() && request.auth.uid == userId);
-      allow create: if isSignedIn() && request.auth.uid == userId;
+        || (isBarber(resource.data.branchId)
+          && ((('barberUid' in resource.data) && resource.data.barberUid == request.auth.uid)
+            || resource.data.barberId == request.auth.uid));
+      allow create: if isOwner()
+        || (('branchId' in request.resource.data) && request.resource.data.branchId != null && isBranchManager(request.resource.data.branchId));
       allow update: if isOwner()
-        || (isSignedIn()
-          && request.auth.uid == userId
-          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['referredUsers', 'rewardsEarned']));
+        || (('branchId' in resource.data)
+          && resource.data.branchId != null
+          && isBranchManager(resource.data.branchId)
+          && ('branchId' in request.resource.data)
+          && request.resource.data.branchId == resource.data.branchId);
       allow delete: if isOwner();
     }
 
-    // 9. Payment history (user-scoped)
+    // 8. Referrals (user-scoped; rewards cannot be self-granted from client)
+    match /referrals/{userId} {
+      allow read: if isOwner() || (isActiveUser() && request.auth.uid == userId);
+      allow create: if isOwner()
+        || (isActiveUser()
+          && request.auth.uid == userId
+          && (!('rewardsEarned' in request.resource.data) || request.resource.data.rewardsEarned == 0));
+      allow update: if isOwner();
+      allow delete: if isOwner();
+    }
+
+    // 9. Payment history (user-scoped read; trusted server/owner writes only)
     match /paymentHistory/{paymentId} {
-      allow read: if isOwner() || (isSignedIn() && resource.data.userId == request.auth.uid);
-      allow create: if isOwner() || (isSignedIn() && request.resource.data.userId == request.auth.uid);
-      allow update, delete: if isOwner();
+      allow read: if isOwner() || (isActiveUser() && resource.data.userId == request.auth.uid);
+      allow create, update, delete: if isOwner();
     }
 
     // 10. Notification settings (user-scoped)
     match /notificationSettings/{userId} {
-      allow read, write: if isOwner() || (isSignedIn() && request.auth.uid == userId);
+      allow read, write: if isOwner() || (isActiveUser() && request.auth.uid == userId);
     }
 
-    // 11. Barber availability & working hours
+    // 11. Barber availability & working hours (branch-scoped for managers, self-scoped for barbers)
     match /barberAvailability/{barberId} {
-      allow read: if isSignedIn();
-      allow create, update: if isOwner()
-        || (isAnyBarber() && request.auth.uid == barberId)
-        || isAnyBranchManager();
+      allow read: if isActiveUser();
+      allow create: if isOwner()
+        || (isAnyBarber()
+          && request.auth.uid == barberId
+          && (!('branchId' in request.resource.data) || request.resource.data.branchId == authBranch()))
+        || (exists(/databases/$(database)/documents/users/$(barberId))
+          && ('branchId' in get(/databases/$(database)/documents/users/$(barberId)).data)
+          && isBranchManager(get(/databases/$(database)/documents/users/$(barberId)).data.branchId)
+          && ('branchId' in request.resource.data)
+          && request.resource.data.branchId == get(/databases/$(database)/documents/users/$(barberId)).data.branchId);
+      allow update: if isOwner()
+        || (isAnyBarber()
+          && request.auth.uid == barberId
+          && (!('branchId' in resource.data) || !('branchId' in request.resource.data) || request.resource.data.branchId == resource.data.branchId))
+        || (('branchId' in resource.data) && isBranchManager(resource.data.branchId)
+          && ('branchId' in request.resource.data)
+          && request.resource.data.branchId == resource.data.branchId)
+        || (exists(/databases/$(database)/documents/users/$(barberId))
+          && ('branchId' in get(/databases/$(database)/documents/users/$(barberId)).data)
+          && isBranchManager(get(/databases/$(database)/documents/users/$(barberId)).data.branchId)
+          && ('branchId' in request.resource.data)
+          && request.resource.data.branchId == get(/databases/$(database)/documents/users/$(barberId)).data.branchId);
       allow delete: if isOwner();
     }
 
     match /workingHours/{barberId} {
-      allow read: if isSignedIn();
-      allow create, update: if isOwner()
-        || (isAnyBarber() && request.auth.uid == barberId)
-        || isAnyBranchManager();
+      allow read: if isActiveUser();
+      allow create: if isOwner()
+        || (isAnyBarber()
+          && request.auth.uid == barberId
+          && (!('branchId' in request.resource.data) || request.resource.data.branchId == authBranch()))
+        || (exists(/databases/$(database)/documents/users/$(barberId))
+          && ('branchId' in get(/databases/$(database)/documents/users/$(barberId)).data)
+          && isBranchManager(get(/databases/$(database)/documents/users/$(barberId)).data.branchId)
+          && ('branchId' in request.resource.data)
+          && request.resource.data.branchId == get(/databases/$(database)/documents/users/$(barberId)).data.branchId);
+      allow update: if isOwner()
+        || (isAnyBarber()
+          && request.auth.uid == barberId
+          && (!('branchId' in resource.data) || !('branchId' in request.resource.data) || request.resource.data.branchId == resource.data.branchId))
+        || (('branchId' in resource.data) && isBranchManager(resource.data.branchId)
+          && ('branchId' in request.resource.data)
+          && request.resource.data.branchId == resource.data.branchId)
+        || (exists(/databases/$(database)/documents/users/$(barberId))
+          && ('branchId' in get(/databases/$(database)/documents/users/$(barberId)).data)
+          && isBranchManager(get(/databases/$(database)/documents/users/$(barberId)).data.branchId)
+          && ('branchId' in request.resource.data)
+          && request.resource.data.branchId == get(/databases/$(database)/documents/users/$(barberId)).data.branchId);
       allow delete: if isOwner();
     }
 
-    // 12. Customer notes (private to barber & owner)
+    // 12. Customer notes (private to owning barber & owner)
     match /customerNotes/{noteId} {
-      allow read: if isOwner() || (isAnyBarber() && resource.data.barberId == request.auth.uid);
-      allow create, update: if isOwner()
-        || (isAnyBarber() && request.resource.data.barberId == request.auth.uid);
-      allow delete: if isOwner() || (isAnyBarber() && resource.data.barberId == request.auth.uid);
+      allow read: if isOwner() || isBarberSelf(resource.data);
+      allow create: if isOwner() || isBarberSelf(request.resource.data);
+      allow update: if isOwner() || (isBarberSelf(resource.data) && isBarberSelf(request.resource.data));
+      allow delete: if isOwner() || isBarberSelf(resource.data);
     }
 
-    // 13. Barber services
+    // 13. Barber services (FINAL DECISION: shared branch catalog only; barbers cannot create/edit/delete or set prices)
     match /barberServices/{serviceId} {
-      allow read: if isSignedIn();
-      allow create, update: if isOwner()
-        || (isAnyBarber() && request.resource.data.barberId == request.auth.uid)
-        || isAnyBranchManager();
-      allow delete: if isOwner() || (isAnyBarber() && resource.data.barberId == request.auth.uid);
+      allow read: if isActiveUser();
+      allow create: if isOwner()
+        || (('branchId' in request.resource.data) && isBranchManager(request.resource.data.branchId));
+      allow update: if isOwner()
+        || (('branchId' in resource.data)
+          && isBranchManager(resource.data.branchId)
+          && ('branchId' in request.resource.data)
+          && request.resource.data.branchId == resource.data.branchId);
+      allow delete: if isOwner()
+        || (('branchId' in resource.data) && isBranchManager(resource.data.branchId));
     }
 
-    // 14. Barber reports (sensitive)
+    // 14. Barber reports (sensitive, branch-scoped for managers, self-scoped + branch-verified for barbers)
     match /barberReports/{reportId} {
       allow read: if isOwner()
-        || (isAnyBarber() && resource.data.barberId == request.auth.uid)
-        || isAnyBranchManager();
+        || isBarberSelf(resource.data)
+        || (('branchId' in resource.data) && isBranchManager(resource.data.branchId));
       allow create: if isOwner()
-        || (isAnyBarber() && request.resource.data.barberId == request.auth.uid);
+        || (isBarberSelf(request.resource.data)
+          && ('branchId' in request.resource.data)
+          && request.resource.data.branchId == authBranch());
       allow update, delete: if isOwner();
     }
 
     // 15. Bulk notifications (branch-scoped)
     match /bulkNotifications/{notifId} {
       allow read: if isOwner() || isBranchManager(resource.data.branchId);
-      allow create, update: if isOwner() || isBranchManager(request.resource.data.branchId);
+      allow create: if isOwner()
+        || (('branchId' in request.resource.data) && request.resource.data.branchId != null && isBranchManager(request.resource.data.branchId));
+      allow update: if isOwner()
+        || (('branchId' in resource.data)
+          && resource.data.branchId != null
+          && isBranchManager(resource.data.branchId)
+          && ('branchId' in request.resource.data)
+          && request.resource.data.branchId == resource.data.branchId);
       allow delete: if isOwner();
     }
 
     // 16. Branch settings
     match /branchSettings/{branchId} {
-      allow read: if isSignedIn();
-      allow write: if isManagerForBranch(branchId);
+      allow read: if isActiveUser();
+      allow create, update: if isManagerForBranch(branchId)
+        && (!('branchId' in request.resource.data) || request.resource.data.branchId == branchId);
+      allow delete: if isOwner();
+    }
+
+    // 17. Owner-managed public holidays & exceptional branch closures
+    match /branchClosures/{closureId} {
+      allow read: if isActiveUser();
+      allow write: if isOwner();
+    }
+
+    // 18. Barber-specific customer blocklist (written only by trusted Cloud Functions)
+    match /barberBlocks/{blockId} {
+      allow read: if isOwner()
+        || isBarberSelf(resource.data)
+        || (('branchId' in resource.data) && isBranchManager(resource.data.branchId));
+      allow write: if false;
+    }
+
+    // 19. Public non-PII barber reviews (written only by trusted `submitBookingReview` Cloud Function)
+    match /barberReviews/{bookingId} {
+      allow read: if isActiveUser();
+      allow write: if false;
+    }
+
+    // 20. Persistent in-app notifications (created by trusted Cloud Functions; recipients may mark as read)
+    match /notifications/{notifId} {
+      allow read: if isOwner()
+        || (isActiveUser() && resource.data.recipientUid == request.auth.uid);
+      allow update: if isActiveUser()
+        && resource.data.recipientUid == request.auth.uid
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['read', 'readAt'])
+        && request.resource.data.read is bool;
+      allow create, delete: if isOwner();
+    }
+
+    // 21. Manual refund obligations & records (owner manages refunds; branch managers read own branch)
+    match /refunds/{refundId} {
+      allow read: if isOwner()
+        || (('branchId' in resource.data) && isBranchManager(resource.data.branchId));
+      allow write: if isOwner();
     }
 
     // Default deny for any other collection

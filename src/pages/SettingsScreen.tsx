@@ -17,6 +17,8 @@ const SettingsScreen: React.FC<Props> = ({ onBack, onHistory, onAdmin, onLogout 
   const [editName, setEditName] = useState(user?.name || '');
   const [editPhone, setEditPhone] = useState(user?.phone || '');
   const [editAvatar, setEditAvatar] = useState(user?.avatar || '');
+  const [avatarFile, setAvatarFile] = useState<File | null>(null);
+  const [saveError, setSaveError] = useState('');
   const [isSaving, setIsSaving] = useState(false);
   const fileInputRef = useRef<HTMLInputElement>(null);
 
@@ -27,30 +29,49 @@ const SettingsScreen: React.FC<Props> = ({ onBack, onHistory, onAdmin, onLogout 
   const handleAvatarChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (file) {
-      const reader = new FileReader();
-      reader.onloadend = () => {
-        setEditAvatar(reader.result as string);
-      };
-      reader.readAsDataURL(file);
+      if (file.size > 5 * 1024 * 1024) {
+        setSaveError(language === 'ar' ? 'حجم الصورة يجب أن لا يتجاوز 5 ميجابايت' : 'Avatar image must be under 5MB');
+        return;
+      }
+      setSaveError('');
+      setAvatarFile(file);
+      setEditAvatar(URL.createObjectURL(file));
     }
   };
 
   const handleSave = async () => {
     if (!user?.uid) return;
     setIsSaving(true);
+    setSaveError('');
     try {
       const updates: { name?: string; phone?: string; avatar?: string } = {};
       if (editName.trim() !== user.name) updates.name = editName.trim();
-      if (editPhone.trim() !== user.phone) updates.phone = editPhone.trim();
-      if (editAvatar !== user.avatar) updates.avatar = editAvatar;
+      if (editPhone.trim() !== user.phone) {
+        const cleaned = editPhone.trim();
+        if (cleaned.length < 7 || cleaned.length > 20) {
+          setSaveError(language === 'ar' ? 'رقم الجوال غير صالح' : 'Invalid phone number length');
+          return;
+        }
+        updates.phone = cleaned;
+      }
+      if (avatarFile) {
+        const uploadedUrl = await firebase.uploadUserAvatar(user.uid, avatarFile);
+        updates.avatar = uploadedUrl;
+      }
 
       if (Object.keys(updates).length > 0) {
-        await firebase.updateUserProfile(user.uid, updates);
+        const ok = await firebase.updateUserProfile(user.uid, updates);
+        if (!ok) {
+          setSaveError(language === 'ar' ? 'تعذر حفظ التعديلات. حاول مرة أخرى.' : 'Failed to save profile changes.');
+          return;
+        }
         setUser({ ...user, ...updates });
       }
+      setAvatarFile(null);
       setIsEditing(false);
     } catch (error) {
       console.error('خطأ في حفظ التعديلات:', error);
+      setSaveError(language === 'ar' ? 'تعذر رفع الصورة أو حفظ البيانات.' : 'Failed to upload avatar or save profile.');
     } finally {
       setIsSaving(false);
     }
@@ -127,10 +148,15 @@ const SettingsScreen: React.FC<Props> = ({ onBack, onHistory, onAdmin, onLogout 
             <p className="text-[10px] font-black uppercase tracking-[0.2em] text-primary/60 mb-3 px-1">{t('profile')}</p>
             <div className="space-y-1 bg-white/5 rounded-3xl border border-white/10 p-2 overflow-hidden shadow-2xl">
               {isEditing ? (
-                <div className="flex gap-2 p-4">
+                <div className="p-4 space-y-2">
+                  {saveError && (
+                    <p className="text-red-400 text-xs font-bold text-center">{saveError}</p>
+                  )}
+                <div className="flex gap-2">
                   <button
                     onClick={() => {
                       setIsEditing(false);
+                      setSaveError('');
                       setEditName(user?.name || '');
                       setEditPhone(user?.phone || '');
                       setEditAvatar(user?.avatar || '');
@@ -146,6 +172,7 @@ const SettingsScreen: React.FC<Props> = ({ onBack, onHistory, onAdmin, onLogout 
                   >
                     {isSaving ? (language === 'ar' ? 'جاري الحفظ...' : 'Saving...') : (language === 'ar' ? 'حفظ' : 'Save')}
                   </button>
+                </div>
                 </div>
               ) : (
                 <button

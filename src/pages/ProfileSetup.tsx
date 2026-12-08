@@ -26,7 +26,7 @@ const ProfileSetup: React.FC<{ initialData: any, onDone: (u: User) => void }> = 
   }, [name]);
 
   useEffect(() => {
-    // رقم سعودي وطني مع الصفر: 11 رقم يبدأ بـ 05 (مثال: 05512345678)
+    // Turkish mobile format with leading 0: 11 digits starting with 05 (e.g., 0532 123 4567)
     setPhoneValid(/^05\d{9}$/.test(phoneDigits));
   }, [phoneDigits]);
 
@@ -43,9 +43,9 @@ const ProfileSetup: React.FC<{ initialData: any, onDone: (u: User) => void }> = 
   const normalizePhoneDigits = (rawInput: string) => {
     let d = rawInput.replace(/\D/g, '');
     if (!d) return '';
-    // +966 ثم الرقم الوطني بدون 0 الأولى (مثلاً 966551234567 → 0551234567…)
-    if (d.startsWith('966')) {
-      const rest = d.slice(3);
+    // +90 (Turkey) followed by 5XXXXXXXXX → 05XXXXXXXXX
+    if (d.startsWith('90')) {
+      const rest = d.slice(2);
       if (rest.startsWith('5')) {
         d = '0' + rest;
       }
@@ -226,10 +226,10 @@ const ProfileSetup: React.FC<{ initialData: any, onDone: (u: User) => void }> = 
               )}
             </label>
             <div className="relative">
-              {/* Country code badge */}
+              {/* Country code badge (Turkey +90) */}
               <div className={`absolute ${isAr ? 'right-4' : 'left-4'} top-1/2 -translate-y-1/2 flex items-center gap-1.5 bg-white/5 border border-white/10 rounded-xl px-3 py-1.5`}>
-                <span className="text-sm">🇸🇦</span>
-                <span className="text-gray-400 text-xs font-bold" dir="ltr">+966</span>
+                <span className="text-sm">🇹🇷</span>
+                <span className="text-gray-400 text-xs font-bold" dir="ltr">+90</span>
               </div>
               <input
                 ref={phoneRef}

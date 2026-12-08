@@ -1,30 +1,44 @@
 
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { firebase } from '../services/FirebaseMock';
 import { User } from '../types';
 import { useApp } from '../app/App';
 
 interface Props {
   onLogin: (u: Partial<User>) => void;
+  initialError?: string;
 }
 
-const AuthScreen: React.FC<Props> = ({ onLogin }) => {
+const AuthScreen: React.FC<Props> = ({ onLogin, initialError = '' }) => {
   const { language } = useApp();
   const isAr = language === 'ar';
   const [isLoading, setIsLoading] = useState(false);
-  const [error, setError] = useState('');
+  const [error, setError] = useState(initialError);
+
+  useEffect(() => {
+    if (initialError) setError(initialError);
+  }, [initialError]);
 
   const login = async () => {
     setIsLoading(true);
     setError('');
     try {
       const userData = await firebase.loginWithGoogle();
+      if ((userData as any)?._redirecting) {
+        return;
+      }
       onLogin(userData);
     } catch (err: any) {
       console.error('Login error:', err);
       const code = err?.code || '';
       const stage = err?.stage || '';
-      if (stage === 'firestore_profile_read' || code === 'permission-denied') {
+      if (code === 'auth/user-disabled') {
+        setError(
+          isAr
+            ? 'تم تعطيل هذا الحساب. يرجى التواصل مع إدارة الصالون.'
+            : 'This account has been disabled. Please contact salon management.'
+        );
+      } else if (stage === 'firestore_profile_read' || code === 'permission-denied') {
         setError(
           isAr
             ? 'تم التحقق من حساب Google بنجاح، لكن تعذر قراءة ملفك الشخصي من قاعدة البيانات (صلاحيات غير كافية).'

@@ -17,11 +17,15 @@ import {
 import { db } from './firebaseConfig';
 import type {
   Booking,
+  BranchClosure,
   BranchService,
   BranchSettings,
   BulkNotification,
   BarberAvailability,
+  BarberBlock,
+  BarberDaySlotsDoc,
   BarberReport,
+  BarberReview,
   BarberService,
   Coupon,
   CustomerNote,
@@ -29,7 +33,10 @@ import type {
   FinancialRecord,
   NotificationSettings,
   PaymentHistory,
+  PersistentNotification,
+  PublicBarberDoc,
   Referral,
+  RefundRecord,
   Salary,
   WorkingHours,
 } from '../types';
@@ -51,6 +58,13 @@ const C = {
   barberReports: 'barberReports',
   bulkNotifications: 'bulkNotifications',
   branchSettings: 'branchSettings',
+  publicBarbers: 'publicBarbers',
+  barberSlots: 'barberSlots',
+  branchClosures: 'branchClosures',
+  barberBlocks: 'barberBlocks',
+  barberReviews: 'barberReviews',
+  notifications: 'notifications',
+  refunds: 'refunds',
 } as const;
 
 function favDocId(userId: string, barberId: string) {
@@ -66,8 +80,46 @@ function forFirestore<T>(data: T): T {
   return JSON.parse(JSON.stringify(data)) as T;
 }
 
+export async function fsGetBooking(id: string): Promise<Booking | null> {
+  const s = await getDoc(doc(db, C.bookings, id));
+  if (!s.exists()) return null;
+  const data = s.data() as Booking;
+  return { ...data, id: data.id || s.id };
+}
+
 export async function fsListBookings(): Promise<Booking[]> {
   const snap = await getDocs(collection(db, C.bookings));
+  return snap.docs.map((d) => {
+    const data = d.data() as Booking;
+    return { ...data, id: data.id || d.id };
+  });
+}
+
+export async function fsListBookingsForUser(userId: string): Promise<Booking[]> {
+  const q = query(collection(db, C.bookings), where('userId', '==', userId));
+  const snap = await getDocs(q);
+  return snap.docs.map((d) => {
+    const data = d.data() as Booking;
+    return { ...data, id: data.id || d.id };
+  });
+}
+
+export async function fsListBookingsForBranch(branchName: string): Promise<Booking[]> {
+  const q = query(collection(db, C.bookings), where('branchName', '==', branchName));
+  const snap = await getDocs(q);
+  return snap.docs.map((d) => {
+    const data = d.data() as Booking;
+    return { ...data, id: data.id || d.id };
+  });
+}
+
+export async function fsListBookingsForBarber(branchName: string, barberUid: string): Promise<Booking[]> {
+  const q = query(
+    collection(db, C.bookings),
+    where('branchName', '==', branchName),
+    where('barberUid', '==', barberUid)
+  );
+  const snap = await getDocs(q);
   return snap.docs.map((d) => {
     const data = d.data() as Booking;
     return { ...data, id: data.id || d.id };
@@ -132,8 +184,11 @@ export async function fsIncrementCouponUse(code: string): Promise<boolean> {
   return true;
 }
 
-export async function fsListFinancialRecords(): Promise<FinancialRecord[]> {
-  const snap = await getDocs(collection(db, C.financialRecords));
+export async function fsListFinancialRecords(branchId?: string): Promise<FinancialRecord[]> {
+  const q = branchId
+    ? query(collection(db, C.financialRecords), where('branchId', '==', branchId))
+    : collection(db, C.financialRecords);
+  const snap = await getDocs(q);
   return snap.docs.map((d) => {
     const data = d.data() as FinancialRecord;
     return { ...data, id: data.id || d.id };
@@ -161,14 +216,28 @@ export async function fsSetBranchServices(branchId: string, services: BranchServ
   await setDoc(doc(db, C.branchCatalog, branchId), { services }, { merge: true });
 }
 
-export async function fsListSalaries(): Promise<Salary[]> {
-  const snap = await getDocs(collection(db, C.salaries));
+export async function fsListSalaries(branchId?: string, barberUid?: string): Promise<Salary[]> {
+  let q;
+  if (barberUid && branchId) {
+    q = query(
+      collection(db, C.salaries),
+      where('branchId', '==', branchId),
+      where('barberUid', '==', barberUid)
+    );
+  } else if (branchId) {
+    q = query(collection(db, C.salaries), where('branchId', '==', branchId));
+  } else if (barberUid) {
+    q = query(collection(db, C.salaries), where('barberUid', '==', barberUid));
+  } else {
+    q = collection(db, C.salaries);
+  }
+  const snap = await getDocs(q);
   return snap.docs.map((d) => d.data() as Salary);
 }
 
 export async function fsUpsertSalary(s: Salary): Promise<void> {
-  const id = salaryDocId(s.barberId, s.branchId);
-  await setDoc(doc(db, C.salaries, id), s);
+  const id = salaryDocId(s.barberUid || s.barberId, s.branchId);
+  await setDoc(doc(db, C.salaries, id), forFirestore(s));
 }
 
 export async function fsGetReferral(userId: string): Promise<Referral | null> {
@@ -210,7 +279,8 @@ export async function fsSetNotificationSettings(s: NotificationSettings): Promis
 }
 
 export async function fsSetBarberAvailability(a: BarberAvailability): Promise<void> {
-  await setDoc(doc(db, C.barberAvailability, a.barberId), a);
+  const docId = a.barberUid || a.barberId;
+  await setDoc(doc(db, C.barberAvailability, docId), forFirestore(a));
 }
 
 export async function fsGetBarberAvailability(barberId: string): Promise<BarberAvailability | null> {
@@ -225,7 +295,8 @@ export async function fsListBarberAvailability(): Promise<BarberAvailability[]> 
 }
 
 export async function fsSetWorkingHours(w: WorkingHours): Promise<void> {
-  await setDoc(doc(db, C.workingHours, w.barberId), w);
+  const docId = w.barberUid || w.barberId;
+  await setDoc(doc(db, C.workingHours, docId), forFirestore(w));
 }
 
 export async function fsGetWorkingHours(barberId: string): Promise<WorkingHours | null> {
@@ -240,11 +311,14 @@ export async function fsListWorkingHours(): Promise<WorkingHours[]> {
 }
 
 export async function fsAddCustomerNote(n: CustomerNote): Promise<void> {
-  await setDoc(doc(db, C.customerNotes, n.id), n);
+  await setDoc(doc(db, C.customerNotes, n.id), forFirestore(n));
 }
 
-export async function fsListCustomerNotes(): Promise<CustomerNote[]> {
-  const snap = await getDocs(collection(db, C.customerNotes));
+export async function fsListCustomerNotes(barberUid?: string): Promise<CustomerNote[]> {
+  const q = barberUid
+    ? query(collection(db, C.customerNotes), where('barberUid', '==', barberUid))
+    : collection(db, C.customerNotes);
+  const snap = await getDocs(q);
   return snap.docs.map((d) => {
     const data = d.data() as CustomerNote;
     return { ...data, id: data.id || d.id };
@@ -256,11 +330,14 @@ export async function fsDeleteCustomerNote(noteId: string): Promise<void> {
 }
 
 export async function fsAddBarberService(s: BarberService): Promise<void> {
-  await setDoc(doc(db, C.barberServices, s.id), s);
+  await setDoc(doc(db, C.barberServices, s.id), forFirestore(s));
 }
 
-export async function fsListBarberServices(): Promise<BarberService[]> {
-  const snap = await getDocs(collection(db, C.barberServices));
+export async function fsListBarberServices(barberUid?: string): Promise<BarberService[]> {
+  const q = barberUid
+    ? query(collection(db, C.barberServices), where('barberUid', '==', barberUid))
+    : collection(db, C.barberServices);
+  const snap = await getDocs(q);
   return snap.docs.map((d) => {
     const data = d.data() as BarberService;
     return { ...data, id: data.id || d.id };
@@ -273,7 +350,7 @@ export async function fsPatchBarberService(id: string, patch: Partial<BarberServ
 
 export async function fsAddBarberReport(r: BarberReport): Promise<void> {
   const id = `rep_${Date.now()}_${Math.random().toString(36).slice(2, 9)}`;
-  await setDoc(doc(db, C.barberReports, id), { ...r, _id: id });
+  await setDoc(doc(db, C.barberReports, id), forFirestore({ ...r, _id: id }));
 }
 
 export async function fsCreateBulkNotification(n: BulkNotification): Promise<void> {
@@ -307,12 +384,59 @@ export async function fsGetBranchSettings(branchId: string): Promise<BranchSetti
 }
 
 export async function fsSetBranchSettings(s: BranchSettings): Promise<void> {
-  await setDoc(doc(db, C.branchSettings, s.branchId), s);
+  await setDoc(doc(db, C.branchSettings, s.branchId), forFirestore(s));
 }
 
 export async function fsListBranchSettings(): Promise<BranchSettings[]> {
   const snap = await getDocs(collection(db, C.branchSettings));
   return snap.docs.map((d) => d.data() as BranchSettings);
+}
+
+export async function fsGetBarberAvailabilityDoc(barberUid: string): Promise<BarberAvailability | null> {
+  const s = await getDoc(doc(db, C.barberAvailability, barberUid));
+  return s.exists() ? (s.data() as BarberAvailability) : null;
+}
+
+export async function fsListBranchClosures(branchId?: string): Promise<BranchClosure[]> {
+  const snap = await getDocs(collection(db, C.branchClosures));
+  const list = snap.docs.map((d) => ({ ...(d.data() as BranchClosure), id: d.id }));
+  return branchId ? list.filter((c) => Array.isArray(c.branchIds) && c.branchIds.includes(branchId)) : list;
+}
+
+export async function fsListBarberBlocks(barberUid: string): Promise<BarberBlock[]> {
+  const q = query(collection(db, C.barberBlocks), where('barberUid', '==', barberUid));
+  const snap = await getDocs(q);
+  return snap.docs.map((d) => ({ ...(d.data() as BarberBlock), id: d.id }));
+}
+
+export async function fsListBarberReviews(barberUid: string): Promise<BarberReview[]> {
+  const q = query(collection(db, C.barberReviews), where('barberUid', '==', barberUid));
+  const snap = await getDocs(q);
+  return snap.docs
+    .map((d) => ({ ...(d.data() as BarberReview), id: d.id }))
+    .sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
+}
+
+export async function fsListNotificationsForUser(uid: string): Promise<PersistentNotification[]> {
+  const q = query(collection(db, C.notifications), where('recipientUid', '==', uid));
+  const snap = await getDocs(q);
+  return snap.docs
+    .map((d) => ({ ...(d.data() as PersistentNotification), id: d.id }))
+    .sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
+}
+
+export async function fsMarkNotificationRead(notifId: string): Promise<void> {
+  await updateDoc(doc(db, C.notifications, notifId), { read: true, readAt: Date.now() });
+}
+
+export async function fsListRefunds(branchId?: string): Promise<RefundRecord[]> {
+  const q = branchId
+    ? query(collection(db, C.refunds), where('branchId', '==', branchId))
+    : collection(db, C.refunds);
+  const snap = await getDocs(q);
+  return snap.docs
+    .map((d) => ({ ...(d.data() as RefundRecord), id: d.id }))
+    .sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
 }
 
 /** Replace in-memory backup restore for cloud */
@@ -348,6 +472,27 @@ export async function fsRestoreFromBackup(data: {
       await setDoc(doc(db, C.branchSettings, s.branchId), forFirestore(s));
     }
   }
+}
+
+export async function fsGetBarberDaySlots(barberUid: string, date: string): Promise<BarberDaySlotsDoc | null> {
+  const s = await getDoc(doc(db, C.barberSlots, `${barberUid}_${date}`));
+  if (!s.exists()) return null;
+  return s.data() as BarberDaySlotsDoc;
+}
+
+export async function fsListPublicBarbers(branchId?: string): Promise<PublicBarberDoc[]> {
+  const q = branchId
+    ? query(
+        collection(db, C.publicBarbers),
+        where('isVisible', '==', true),
+        where('branchId', '==', branchId)
+      )
+    : query(collection(db, C.publicBarbers), where('isVisible', '==', true));
+  const snap = await getDocs(q);
+  return snap.docs.map((d) => {
+    const data = d.data() as PublicBarberDoc;
+    return { ...data, uid: data.uid || d.id };
+  });
 }
 
 export async function fsGetCouponByCode(code: string): Promise<Coupon | null> {

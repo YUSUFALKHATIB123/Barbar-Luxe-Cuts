@@ -2,6 +2,8 @@
 import React, { useState, useEffect, useMemo, useRef } from 'react';
 import { firebase } from '../services/FirebaseMock';
 import { Booking, AvailabilityStatus, WorkingHours, CustomerNote, BarberService } from '../types';
+import { resolveBarberBranch } from '../utils/branchIdentity';
+import { getIstanbulDateOffsetIso, isSundayDate, MAX_ADVANCE_BOOKING_DAYS } from '../utils/bookingSlots';
 import { useApp } from '../app/App';
 import BookingCountdown from '../components/BookingCountdown';
 
@@ -62,27 +64,23 @@ const BarberDashboard: React.FC<{ onProfile: () => void }> = ({ onProfile }) => 
   const [workingHours, setWorkingHours] = useState<WorkingHours | null>(null);
   const [customerNotes, setCustomerNotes] = useState<CustomerNote[]>([]);
   const [barberServices, setBarberServices] = useState<BarberService[]>([]);
+  const [walkInServices, setWalkInServices] = useState<Array<{ id: string; nameAr: string; nameEn: string; price: number; duration: number }>>([]);
   const [showWorkingHoursModal, setShowWorkingHoursModal] = useState(false);
   const [showNoteModal, setShowNoteModal] = useState(false);
   const [selectedUserId, setSelectedUserId] = useState<string>('');
   const [noteText, setNoteText] = useState('');
   const [selectedBookingForNote, setSelectedBookingForNote] = useState<Booking | null>(null);
 
-  const branchName = useMemo(() => {
-    const first = bookings.find(b => b.branchName);
-    return first?.branchName || 'Olaya Main';
-  }, [bookings]);
+  const branchName = useMemo(() => resolveBarberBranch(user), [user]);
 
   const rescheduleDates = useMemo(() => {
     const arr: { iso: string; label: string }[] = [];
-    for (let i = 0; i < 7; i++) {
-      const d = new Date();
-      d.setDate(d.getDate() + i);
-      const y = d.getFullYear();
-      const m = String(d.getMonth() + 1).padStart(2, '0');
-      const day = String(d.getDate()).padStart(2, '0');
-      const iso = `${y}-${m}-${day}`;
-      const label = i === 0 ? t('today') : d.toLocaleDateString(language === 'ar' ? 'ar-SA' : 'en-US', { weekday: 'short', day: 'numeric', month: 'short' });
+    for (let i = 0; i <= MAX_ADVANCE_BOOKING_DAYS; i++) {
+      const iso = getIstanbulDateOffsetIso(i);
+      if (isSundayDate(iso)) continue;
+      const [y, m, day] = iso.split('-').map((n) => parseInt(n, 10));
+      const d = new Date(Date.UTC(y, m - 1, day, 12, 0, 0));
+      const label = i === 0 ? t('today') : d.toLocaleDateString(language === 'ar' ? 'ar-SA' : 'en-US', { weekday: 'short', day: 'numeric', month: 'short', timeZone: 'Europe/Istanbul' });
       arr.push({ iso, label });
     }
     return arr;
@@ -94,8 +92,8 @@ const BarberDashboard: React.FC<{ onProfile: () => void }> = ({ onProfile }) => 
   }, []);
 
   const load = async () => {
-    if (!user?.name) return;
-    const data = await firebase.getBookings(undefined, user.name);
+    if (!user?.uid || !user?.name || !branchName) return;
+    const data = await firebase.getBookings(undefined, user.name, branchName, user.uid);
     const activeCount = data.filter(b => b.status === 'Pending' || b.status === 'Approved').length;
     if (previousBookingCount.current > 0 && activeCount > previousBookingCount.current) {
       setNewBookingToast(true);
@@ -104,31 +102,38 @@ const BarberDashboard: React.FC<{ onProfile: () => void }> = ({ onProfile }) => 
     previousBookingCount.current = activeCount;
     setBookings([...data].reverse());
     
-    const dayRev = await firebase.getBarberRevenue(user.name, 'day');
-    const weekRev = await firebase.getBarberRevenue(user.name, 'week');
-    const monthRev = await firebase.getBarberRevenue(user.name, 'month');
+    const dayRev = await firebase.getBarberRevenue(user.uid, 'day', branchName, user.name);
+    const weekRev = await firebase.getBarberRevenue(user.uid, 'week', branchName, user.name);
+    const monthRev = await firebase.getBarberRevenue(user.uid, 'month', branchName, user.name);
     
     // تحميل حالة التوفر
-    const status = await firebase.getBarberAvailability(user.name);
+    const status = await firebase.getBarberAvailability(user.uid, user.name);
     setAvailabilityStatus(status);
     
     // تحميل ساعات العمل
-    const hours = await firebase.getWorkingHours(user.name);
+    const hours = await firebase.getWorkingHours(user.uid, user.name);
     setWorkingHours(hours);
     
     // تحميل ملاحظات العملاء
-    const notes = await firebase.getCustomerNotes(user.name);
+    const notes = await firebase.getCustomerNotes(user.uid);
     setCustomerNotes(notes);
+
+    // تحميل الخدمات الموثوقة لحجز الزيارات المباشرة
+    const authoritativeServices = await firebase.getServicesForBarber(user.uid, branchName);
+    setWalkInServices(authoritativeServices);
+    if (!addService && authoritativeServices.length > 0) {
+      setAddService(authoritativeServices[0].id);
+    }
     
     // تحميل الخدمات الشخصية
-    const services = await firebase.getBarberServices(user.name);
+    const services = await firebase.getBarberServices(user.uid);
     setBarberServices(services);
     const allApproved = data.filter(b => b.status === 'Approved');
     const totalRev = allApproved.reduce((sum, b) => sum + b.amount, 0);
     setMyRevenue({ day: dayRev, week: weekRev, month: monthRev, total: totalRev });
   };
 
-  useEffect(() => { load(); }, [user]);
+  useEffect(() => { load(); }, [user, branchName]);
 
   const filteredBookings = useMemo(() => {
     const query = searchQuery.trim().toLowerCase();
@@ -183,13 +188,29 @@ const BarberDashboard: React.FC<{ onProfile: () => void }> = ({ onProfile }) => 
   return (
     <div className="h-full bg-[#050505] flex flex-col animate-in fade-in duration-500 overflow-hidden">
       <header className="px-8 pt-16 pb-6 border-b border-white/5 flex justify-between items-center bg-black/40 backdrop-blur-xl transition-colors duration-200">
-        <h1 className="text-xl font-black text-primary uppercase tracking-widest">
-          {t('barber_panel')}
-        </h1>
+        <div>
+          <h1 className="text-xl font-black text-primary uppercase tracking-widest">
+            {t('barber_panel')}
+          </h1>
+          {branchName && (
+            <p className="text-[11px] text-gray-400 font-bold mt-1">{branchName}</p>
+          )}
+        </div>
         <button onClick={onProfile} className="w-10 h-10 rounded-full bg-white/5 flex items-center justify-center border border-white/10">
           <span className="material-icons-round text-white">settings</span>
         </button>
       </header>
+
+      {!branchName && (
+        <div className="mx-6 mt-6 p-6 bg-red-500/10 border border-red-500/30 rounded-3xl text-center space-y-2">
+          <span className="material-icons-round text-red-400 text-3xl">error_outline</span>
+          <p className="text-red-300 font-bold text-sm">
+            {language === 'ar'
+              ? 'لم يتم تعيين فرع لهذا الحساب بعد. يرجى التواصل مع إدارة الصالون.'
+              : 'No branch is assigned to this barber account yet. Please contact salon management.'}
+          </p>
+        </div>
+      )}
 
       {newBookingToast && (
         <div className="mx-6 mt-2 py-3 px-4 bg-primary/20 border border-primary rounded-2xl flex items-center gap-2 animate-in slide-in-from-top duration-300">
@@ -231,10 +252,8 @@ const BarberDashboard: React.FC<{ onProfile: () => void }> = ({ onProfile }) => 
               setShowAddModal(true);
               setAddName('');
               setAddPhone('');
-              setAddService(BARBER_SERVICES[0]?.id ?? '1');
-              const d = new Date();
-              const y = d.getFullYear(), m = String(d.getMonth() + 1).padStart(2, '0'), day = String(d.getDate()).padStart(2, '0');
-              setAddDate(`${y}-${m}-${day}`);
+              setAddService(walkInServices[0]?.id ?? '');
+              setAddDate(rescheduleDates[0]?.iso ?? '');
               setAddTime('');
               setAddError('');
             }}
@@ -374,7 +393,72 @@ const BarberDashboard: React.FC<{ onProfile: () => void }> = ({ onProfile }) => 
                 >
                   {t('delete_booking')}
                 </button>
+                {b.paymentMethod === 'transfer' && b.paymentStatus !== 'verified' && b.status !== 'Rejected' && (
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      const r = await firebase.verifyBookingPayment(b.id);
+                      if (r.ok) load();
+                    }}
+                    className="py-2 px-3 rounded-xl border border-emerald-500/30 text-emerald-400 text-[10px] font-black uppercase tracking-widest hover:bg-emerald-500/10"
+                  >
+                    {language === 'ar' ? 'تأكيد التحويل' : 'Verify Transfer'}
+                  </button>
+                )}
+                {b.status === 'Approved' && (
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      const r = await firebase.markBookingCompleted(b.id);
+                      if (r.ok) load();
+                    }}
+                    className="py-2 px-3 rounded-xl border border-blue-500/30 text-blue-400 text-[10px] font-black uppercase tracking-widest hover:bg-blue-500/10"
+                  >
+                    {language === 'ar' ? 'تمت الخدمة' : 'Mark Completed'}
+                  </button>
+                )}
+                {b.userId && b.userId !== 'walk-in' && (
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      const r = await firebase.setBarberCustomerBlock(b.userId, true, 'Blocked by barber');
+                      if (r.ok) alert(language === 'ar' ? 'تم حظر الزبون من الحجز لديك' : 'Customer blocked from booking with you');
+                    }}
+                    className="py-2 px-3 rounded-xl border border-amber-500/30 text-amber-400 text-[10px] font-black uppercase tracking-widest hover:bg-amber-500/10"
+                  >
+                    {language === 'ar' ? 'حظر الزبون' : 'Block Client'}
+                  </button>
+                )}
               </div>
+              {b.cancellationRequest?.status === 'pending_barber' && (
+                <div className="p-3 rounded-2xl bg-amber-500/10 border border-amber-500/30 space-y-2">
+                  <p className="text-amber-300 text-[11px] font-bold">
+                    {language === 'ar' ? 'طلب إلغاء من الزبون بانتظار قرارك' : 'Customer cancellation request pending your decision'}
+                  </p>
+                  <div className="flex gap-2">
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        const r = await firebase.respondToCancellationRequest(b.id, 'approve', 'Approved by barber');
+                        if (r.ok) load();
+                      }}
+                      className="flex-1 py-2 rounded-xl bg-green-500 text-black text-[10px] font-black uppercase"
+                    >
+                      {language === 'ar' ? 'قبول الإلغاء' : 'Approve Cancel'}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        const r = await firebase.respondToCancellationRequest(b.id, 'reject', 'Declined by barber');
+                        if (r.ok) load();
+                      }}
+                      className="flex-1 py-2 rounded-xl bg-red-500/20 text-red-400 border border-red-500/30 text-[10px] font-black uppercase"
+                    >
+                      {language === 'ar' ? 'رفض الإلغاء' : 'Reject Cancel'}
+                    </button>
+                  </div>
+                </div>
+              )}
               {b.status === 'Pending' && (
                 <div className="flex gap-3">
                   <button
@@ -470,61 +554,64 @@ const BarberDashboard: React.FC<{ onProfile: () => void }> = ({ onProfile }) => 
 
         {activeTab === 'availability' && (
           <section className="space-y-6">
-            <div className="bg-[#0D0D0D] border border-white/10 rounded-2xl p-6">
-              <h3 className="text-white font-black text-lg mb-4">{language === 'ar' ? 'حالة التوفر' : 'Availability Status'}</h3>
-              <div className="flex gap-3 mb-6">
-                {(['available', 'busy', 'unavailable'] as AvailabilityStatus[]).map(status => (
+            <div className="bg-[#0D0D0D] border border-white/10 rounded-2xl p-6 space-y-4">
+              <h3 className="text-white font-black text-lg">{language === 'ar' ? 'إدارة التوفر المؤقت' : 'Temporary Unavailability'}</h3>
+              <p className="text-gray-400 text-xs">
+                {language === 'ar'
+                  ? 'يمكنك تعيين فترة عدم توفر مؤقتة تنتهي تلقائياً أو العودة مبكراً في أي وقت.'
+                  : 'Set a time-bound unavailable period that ends automatically, or return early anytime.'}
+              </p>
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+                {[
+                  { labelAr: 'ساعة واحدة', labelEn: '1 Hour', hours: 1 },
+                  { labelAr: 'ساعتان', labelEn: '2 Hours', hours: 2 },
+                  { labelAr: '4 ساعات', labelEn: '4 Hours', hours: 4 },
+                  { labelAr: 'يوم كامل', labelEn: '1 Day', hours: 24 },
+                ].map((opt) => (
                   <button
-                    key={status}
+                    key={opt.hours}
+                    type="button"
                     onClick={async () => {
-                      if (user?.name) {
-                        await firebase.setBarberAvailability(user.name, status);
-                        setAvailabilityStatus(status);
+                      const nowMs = Date.now();
+                      const res = await firebase.setBarberUnavailability({
+                        startUtcMs: nowMs,
+                        endUtcMs: nowMs + opt.hours * 60 * 60 * 1000,
+                        reason: `Unavailable for ${opt.hours}h`,
+                      });
+                      if (res.ok) {
+                        setAvailabilityStatus('unavailable');
+                        const conflictMsg =
+                          res.conflicts && res.conflicts.length > 0
+                            ? (language === 'ar'
+                                ? ` (تنبيه: لديك ${res.conflicts.length} موعد قائم خلال هذه الفترة لم يتم إلغاؤه)`
+                                : ` (Note: ${res.conflicts.length} existing booking(s) overlap and remain active)`)
+                            : '';
+                        alert((language === 'ar' ? `تم تعيين عدم التوفر لمدة ${opt.labelAr}` : `Marked unavailable for ${opt.labelEn}`) + conflictMsg);
+                      } else {
+                        alert(res.error || (language === 'ar' ? 'تعذر تحديث التوفر' : 'Failed to update availability'));
                       }
                     }}
-                    className={`flex-1 py-3 rounded-xl font-black text-sm uppercase ${
-                      availabilityStatus === status
-                        ? status === 'available' ? 'bg-green-500 text-black' :
-                          status === 'busy' ? 'bg-yellow-500 text-black' :
-                          'bg-red-500 text-white'
-                        : 'bg-white/5 text-white/50 border border-white/10'
-                    }`}
+                    className="py-3 px-2 rounded-xl bg-red-500/15 border border-red-500/30 text-red-300 font-black text-xs hover:bg-red-500/25"
                   >
-                    {status === 'available' ? (language === 'ar' ? 'متاح' : 'Available') :
-                     status === 'busy' ? (language === 'ar' ? 'مشغول' : 'Busy') :
-                     (language === 'ar' ? 'غير متاح' : 'Unavailable')}
+                    {language === 'ar' ? opt.labelAr : opt.labelEn}
                   </button>
                 ))}
               </div>
-              
-              <div className="border-t border-white/10 pt-6">
-                <div className="flex justify-between items-center mb-4">
-                  <h4 className="text-white font-black">{language === 'ar' ? 'ساعات العمل' : 'Working Hours'}</h4>
-                  <button
-                    onClick={() => setShowWorkingHoursModal(true)}
-                    className="px-4 py-2 bg-primary text-black font-black rounded-xl text-xs uppercase"
-                  >
-                    {language === 'ar' ? 'تعديل' : 'Edit'}
-                  </button>
-                </div>
-                {workingHours ? (
-                  <div className="space-y-2">
-                    {(Object.entries(workingHours.days) as [string, WorkingHours['days'][string]][]).map(([day, hours]) => (
-                      hours.enabled && (
-                        <div key={day} className="flex justify-between items-center text-sm">
-                          <span className="text-white/80">{language === 'ar' ? 
-                            day === 'monday' ? 'الاثنين' : day === 'tuesday' ? 'الثلاثاء' : day === 'wednesday' ? 'الأربعاء' :
-                            day === 'thursday' ? 'الخميس' : day === 'friday' ? 'الجمعة' : day === 'saturday' ? 'السبت' : 'الأحد'
-                            : day.charAt(0).toUpperCase() + day.slice(1)}</span>
-                          <span className="text-primary">{hours.startTime} - {hours.endTime}</span>
-                        </div>
-                      )
-                    ))}
-                  </div>
-                ) : (
-                  <p className="text-gray-500 text-sm">{language === 'ar' ? 'لم يتم تحديد ساعات العمل' : 'No working hours set'}</p>
-                )}
-              </div>
+              <button
+                type="button"
+                onClick={async () => {
+                  const res = await firebase.setBarberUnavailability({ returnEarly: true });
+                  if (res.ok) {
+                    setAvailabilityStatus('available');
+                    alert(language === 'ar' ? 'تمت العودة للعمل بنجاح — أنت متاح الآن' : 'Returned early — you are available now');
+                  } else {
+                    alert(res.error || (language === 'ar' ? 'تعذر التحديث' : 'Failed to update'));
+                  }
+                }}
+                className="w-full py-3 rounded-xl bg-green-500 text-black font-black text-xs uppercase"
+              >
+                {language === 'ar' ? 'العودة للعمل مبكراً (متاح الآن)' : 'Return Early (Available Now)'}
+              </button>
             </div>
 
             {/* ملاحظات العملاء */}
@@ -603,9 +690,9 @@ const BarberDashboard: React.FC<{ onProfile: () => void }> = ({ onProfile }) => 
             <div className="grid grid-cols-2 gap-3">
               <button
                 onClick={async () => {
-                  if (user?.name) {
+                  if (user?.uid && user?.name) {
                     const today = new Date().toISOString().split('T')[0];
-                    const report = await firebase.generateBarberReport(user.name, 'day', today);
+                    const report = await firebase.generateBarberReport(user.uid, 'day', today, branchName, user.name);
                     const message = language === 'ar' 
                       ? `التقرير اليومي:\nالحجوزات: ${report.totalBookings}\nالمكتملة: ${report.completedBookings}\nالإيرادات: ${report.totalRevenue} ريال\nالتقييم: ${report.averageRating.toFixed(1)}`
                       : `Daily Report:\nBookings: ${report.totalBookings}\nCompleted: ${report.completedBookings}\nRevenue: ${report.totalRevenue} SAR\nRating: ${report.averageRating.toFixed(1)}`;
@@ -619,9 +706,9 @@ const BarberDashboard: React.FC<{ onProfile: () => void }> = ({ onProfile }) => 
               </button>
               <button
                 onClick={async () => {
-                  if (user?.name) {
+                  if (user?.uid && user?.name) {
                     const today = new Date().toISOString().split('T')[0];
-                    const report = await firebase.generateBarberReport(user.name, 'week', today);
+                    const report = await firebase.generateBarberReport(user.uid, 'week', today, branchName, user.name);
                     const message = language === 'ar' 
                       ? `تقرير الأسبوع:\nالحجوزات: ${report.totalBookings}\nالمكتملة: ${report.completedBookings}\nالإيرادات: ${report.totalRevenue} ريال\nالتقييم: ${report.averageRating.toFixed(1)}`
                       : `Weekly Report:\nBookings: ${report.totalBookings}\nCompleted: ${report.completedBookings}\nRevenue: ${report.totalRevenue} SAR\nRating: ${report.averageRating.toFixed(1)}`;
@@ -635,9 +722,9 @@ const BarberDashboard: React.FC<{ onProfile: () => void }> = ({ onProfile }) => 
               </button>
               <button
                 onClick={async () => {
-                  if (user?.name) {
+                  if (user?.uid && user?.name) {
                     const today = new Date().toISOString().split('T')[0];
-                    const report = await firebase.generateBarberReport(user.name, 'month', today);
+                    const report = await firebase.generateBarberReport(user.uid, 'month', today, branchName, user.name);
                     const message = language === 'ar' 
                       ? `تقرير الشهر:\nالحجوزات: ${report.totalBookings}\nالمكتملة: ${report.completedBookings}\nالإيرادات: ${report.totalRevenue} ريال\nالتقييم: ${report.averageRating.toFixed(1)}\nأوقات الذروة: ${report.peakHours.map(h => h.hour).join(', ')}`
                       : `Monthly Report:\nBookings: ${report.totalBookings}\nCompleted: ${report.completedBookings}\nRevenue: ${report.totalRevenue} SAR\nRating: ${report.averageRating.toFixed(1)}\nPeak Hours: ${report.peakHours.map(h => h.hour).join(', ')}`;
@@ -656,8 +743,20 @@ const BarberDashboard: React.FC<{ onProfile: () => void }> = ({ onProfile }) => 
 
       {selectedReceipt && (
         <div className="fixed inset-0 z-[1000] bg-black/95 flex items-center justify-center p-8 modal-overlay-enter" onClick={() => setSelectedReceipt(null)}>
-          <div className="modal-content-enter" onClick={e => e.stopPropagation()}>
-           <img src={selectedReceipt} className="max-w-full max-h-[80vh] object-contain rounded-3xl shadow-2xl" />
+          <div className="modal-content-enter max-w-2xl w-full flex flex-col items-center gap-4" onClick={e => e.stopPropagation()}>
+            {selectedReceipt.toLowerCase().includes('.pdf') ? (
+              <iframe src={selectedReceipt} title="Receipt PDF" className="w-full h-[75vh] rounded-2xl bg-white" />
+            ) : (
+              <img src={selectedReceipt} className="max-w-full max-h-[80vh] object-contain rounded-3xl shadow-2xl" />
+            )}
+            <a
+              href={selectedReceipt}
+              target="_blank"
+              rel="noreferrer"
+              className="px-5 py-2 rounded-xl bg-primary text-black font-black text-xs uppercase"
+            >
+              {language === 'ar' ? 'فتح / تحميل الإيصال' : 'Open / Download Receipt'}
+            </a>
           </div>
         </div>
       )}
@@ -685,7 +784,10 @@ const BarberDashboard: React.FC<{ onProfile: () => void }> = ({ onProfile }) => 
                         onChange={(e) => {
                           if (!workingHours) {
                             const newHours: WorkingHours = {
-                              barberId: user?.name || '',
+                              barberId: user?.uid || '',
+                              barberUid: user?.uid || '',
+                              barberName: user?.name || '',
+                              branchId: branchName,
                               days: { [day]: { enabled: e.target.checked, startTime: '09:00', endTime: '18:00' } },
                               updatedAt: Date.now()
                             };
@@ -756,7 +858,7 @@ const BarberDashboard: React.FC<{ onProfile: () => void }> = ({ onProfile }) => 
                 type="button"
                 onClick={async () => {
                   if (user?.name && workingHours) {
-                    await firebase.setWorkingHours(user.name, workingHours.days);
+                    await firebase.setWorkingHours(user.uid, workingHours.days, { barberName: user.name, branchId: branchName });
                     setShowWorkingHoursModal(false);
                     load();
                   }
@@ -814,7 +916,7 @@ const BarberDashboard: React.FC<{ onProfile: () => void }> = ({ onProfile }) => 
                   if (user?.name && noteText.trim()) {
                     const userId = selectedBookingForNote?.userId || selectedUserId;
                     const userName = selectedBookingForNote?.userName || selectedUserId;
-                    await firebase.addCustomerNote(user.name, userId, userName, noteText.trim());
+                    await firebase.addCustomerNote(user.uid, userId, userName, noteText.trim(), { barberName: user.name, branchId: branchName });
                     setShowNoteModal(false);
                     setNoteText('');
                     setSelectedUserId('');
@@ -927,8 +1029,10 @@ const BarberDashboard: React.FC<{ onProfile: () => void }> = ({ onProfile }) => 
               <div>
                 <label className="block text-white/60 text-[10px] font-bold uppercase mb-1">{t('service')}</label>
                 <select value={addService} onChange={e => setAddService(e.target.value)} className="w-full bg-white/5 border border-white/10 rounded-xl px-4 py-3 text-white">
-                  {BARBER_SERVICES.map(s => (
-                    <option key={s.id} value={s.id} className="bg-[#0d0d0d]">{language === 'ar' ? s.nameAr : s.nameEn}</option>
+                  {(walkInServices.length > 0 ? walkInServices : BARBER_SERVICES.map(s => ({ ...s, price: 0, duration: 45 }))).map(s => (
+                    <option key={s.id} value={s.id} className="bg-[#0d0d0d]">
+                      {language === 'ar' ? s.nameAr : s.nameEn}{s.price > 0 ? ` (${s.price} ${language === 'ar' ? 'ر.س' : 'SAR'})` : ''}
+                    </option>
                   ))}
                 </select>
               </div>
@@ -948,24 +1052,33 @@ const BarberDashboard: React.FC<{ onProfile: () => void }> = ({ onProfile }) => 
               <button type="button" onClick={() => setShowAddModal(false)} className="flex-1 py-3 rounded-2xl border border-white/10 text-white/80 font-bold">{t('back')}</button>
               <button
                 type="button"
-                disabled={!addName.trim() || !addDate || !addTime || addSubmitting}
+                disabled={!addName.trim() || !addService || !addDate || !addTime || addSubmitting}
                 onClick={async () => {
-                  if (!user?.name || !addName.trim() || !addDate || !addTime) return;
+                  if (!user?.name || !branchName || !addName.trim() || !addDate || !addTime) return;
                   setAddError('');
                   setAddSubmitting(true);
-                  const serviceName = BARBER_SERVICES.find(s => s.id === addService);
+                  const chosenService = walkInServices.find(s => s.id === addService);
+                  const fallbackService = BARBER_SERVICES.find(s => s.id === addService);
                   const result = await firebase.createBookingByBarber({
                     barberId: user.name,
+                    barberUid: user.uid,
+                    barberName: user.name,
                     branchName,
                     userName: addName.trim(),
                     userPhone: addPhone.trim() || undefined,
-                    service: serviceName ? (language === 'ar' ? serviceName.nameAr : serviceName.nameEn) : addService,
+                    service: chosenService
+                      ? (language === 'ar' ? chosenService.nameAr : chosenService.nameEn)
+                      : fallbackService
+                        ? (language === 'ar' ? fallbackService.nameAr : fallbackService.nameEn)
+                        : addService,
+                    serviceIds: addService ? [addService] : [],
                     date: addDate,
                     time: addTime,
                   });
                   setAddSubmitting(false);
                   if (result.ok) { load(); setShowAddModal(false); } else {
-                    if (result.error === 'SLOT_TAKEN') setAddError(t('slot_taken'));
+                    if (result.error?.includes('SLOT_TAKEN')) setAddError(t('slot_taken'));
+                    else if (result.error?.includes('SALON_CLOSED_SUNDAY')) setAddError(language === 'ar' ? 'الصالون مغلق يوم الأحد' : 'Salon is closed on Sunday');
                     else setAddError(language === 'ar' ? 'حدث خطأ' : 'Something went wrong');
                   }
                 }}

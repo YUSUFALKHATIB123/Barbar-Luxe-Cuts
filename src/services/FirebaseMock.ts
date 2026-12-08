@@ -1,9 +1,12 @@
 
-import { User, Role, Booking, BookingStatus, FinancialRecord, Salary, BranchService, Favorite, Coupon, Referral, PaymentHistory, NotificationSettings, AvailabilityStatus, BarberAvailability, WorkingHours, CustomerNote, BarberService, BarberReport, BulkNotification, CustomerAnalytics, BranchSettings, BackupData, isManagerOrOwnerRole } from '../types';
-import { auth, db, googleProvider, storage, IS_DEMO_FIREBASE, USE_FIRESTORE_DATA } from './firebaseConfig';
+import { User, Role, Booking, BookingStatus, FinancialRecord, Salary, BranchService, Favorite, Coupon, Referral, PaymentHistory, NotificationSettings, AvailabilityStatus, BarberAvailability, BarberBlock, BarberReview, BarberSlotReservation, BranchClosure, WorkingHours, CustomerNote, BarberService, BarberReport, BulkNotification, CustomerAnalytics, BranchSettings, BackupData, PersistentNotification, PublicBranch, PublicBarber, RefundRecord, isManagerOrOwnerRole } from '../types';
+import { isValidBranchId, mapBranchSettingsToPublicBranch, mapPublicBarberDocToPublicBarber, mapUserToPublicBarber, DEFAULT_BRANCH_IMAGE } from '../utils/branchIdentity';
+import { DEFAULT_SERVICE_DURATION_MINUTES, filterActiveReservations, getIstanbulDateOffsetIso, getIstanbulTodayIso } from '../utils/bookingSlots';
+import { auth, db, functions, googleProvider, storage, IS_DEMO_FIREBASE, USE_FIRESTORE_DATA } from './firebaseConfig';
 import * as F from './firestoreData';
 import { onAuthStateChanged as subscribeToAuth } from 'firebase/auth';
 import { collection, doc, getDoc, getDocs, query, setDoc, updateDoc, where } from 'firebase/firestore';
+import { httpsCallable } from 'firebase/functions';
 import { getDownloadURL, ref, uploadBytes } from 'firebase/storage';
 
 class FirebaseMock {
@@ -52,17 +55,7 @@ class FirebaseMock {
     this.users.set(uid, { uid, name, email, role, phone: '0500000000', avatar: `https://i.pravatar.cc/150?u=${uid}`, branchId });
   }
 
-  async loginWithGoogle(): Promise<Partial<User>> {
-    // تسجيل الدخول الحقيقي عبر Google — بدون أي بديل وهمي
-    if (!auth || !googleProvider) {
-      throw new Error('Firebase Auth غير مُهيّأ. تأكد من إعدادات .env.local');
-    }
-
-    const { signInWithPopup } = await import('firebase/auth');
-    const result = await signInWithPopup(auth, googleProvider);
-    const user = result.user;
-
-    // قراءة الصلاحيات الموثوقة من Custom Claims (إن وجدت)
+  private async resolveAuthenticatedFirebaseUser(user: any): Promise<Partial<User>> {
     let claimRole: Role | undefined;
     let claimBranchId: string | undefined;
     try {
@@ -78,7 +71,6 @@ class FirebaseMock {
       console.warn('Could not read auth token claims:', claimsErr);
     }
 
-    // التحقق من وجود المستخدم في قاعدة البيانات مع عزل أخطاء Firestore عن نجاح Google Auth
     if (db) {
       try {
         const userDocRef = doc(db, 'users', user.uid);
@@ -86,6 +78,12 @@ class FirebaseMock {
 
         if (userDoc.exists()) {
           const userData = userDoc.data() as User;
+          if (userData.disabled === true) {
+            await this.signOut();
+            const disabledErr = new Error('This account has been disabled.') as Error & { code?: string };
+            disabledErr.code = 'auth/user-disabled';
+            throw disabledErr;
+          }
           return {
             ...userData,
             role: claimRole ?? userData.role,
@@ -93,6 +91,9 @@ class FirebaseMock {
           };
         }
       } catch (firestoreErr: any) {
+        if (firestoreErr?.code === 'auth/user-disabled') {
+          throw firestoreErr;
+        }
         const err = new Error(
           firestoreErr?.message || 'Failed to read user profile from Firestore'
         ) as Error & { code?: string; stage?: string };
@@ -102,17 +103,45 @@ class FirebaseMock {
       }
     }
 
-    // مستخدم جديد — لا يوجد في Firestore بعد
-    // نُرجع بدون phone حتى يُوجَّه إلى ProfileSetup
     return {
       uid: user.uid,
       email: user.email || '',
       avatar: user.photoURL || `https://i.pravatar.cc/150?u=${user.uid}`,
       role: claimRole ?? 'customer',
       ...(claimBranchId ? { branchId: claimBranchId } : {}),
-      // نمرر اسم Google كحقل إضافي للاقتراح في فورم ProfileSetup
       googleDisplayName: user.displayName || '',
     } as any;
+  }
+
+  async loginWithGoogle(): Promise<Partial<User>> {
+    // تسجيل الدخول الحقيقي عبر Google — بدون أي بديل وهمي
+    if (!auth || !googleProvider) {
+      throw new Error('Firebase Auth غير مُهيّأ. تأكد من إعدادات .env.local');
+    }
+
+    const { signInWithPopup, signInWithRedirect } = await import('firebase/auth');
+    try {
+      const result = await signInWithPopup(auth, googleProvider);
+      return await this.resolveAuthenticatedFirebaseUser(result.user);
+    } catch (err: any) {
+      const code = err?.code || '';
+      if (
+        code === 'auth/popup-blocked' ||
+        code === 'auth/operation-not-supported-in-this-environment'
+      ) {
+        await signInWithRedirect(auth, googleProvider);
+        return { _redirecting: true } as any;
+      }
+      throw err;
+    }
+  }
+
+  async handleRedirectResult(): Promise<Partial<User> | null> {
+    if (!auth) return null;
+    const { getRedirectResult } = await import('firebase/auth');
+    const result = await getRedirectResult(auth);
+    if (!result?.user) return null;
+    return await this.resolveAuthenticatedFirebaseUser(result.user);
   }
 
   async signOut() {
@@ -150,6 +179,11 @@ class FirebaseMock {
               const userDoc = await getDoc(userDocRef);
               if (userDoc.exists()) {
                 const data = userDoc.data() as User;
+                if (data.disabled === true) {
+                  await this.signOut();
+                  callback({ ...data, disabled: true });
+                  return;
+                }
                 callback({
                   ...data,
                   role: claimRole ?? data.role,
@@ -157,8 +191,18 @@ class FirebaseMock {
                 });
                 return;
               }
-            } catch (firestoreErr) {
+            } catch (firestoreErr: any) {
               console.warn('Auth state profile read failed:', firestoreErr);
+              callback({
+                uid: firebaseUser.uid,
+                email: firebaseUser.email || '',
+                name: firebaseUser.displayName || '',
+                avatar: firebaseUser.photoURL || '',
+                role: claimRole ?? 'customer',
+                ...(claimBranchId ? { branchId: claimBranchId } : {}),
+                _profileReadError: firestoreErr?.code || 'firestore/profile-read-failed',
+              } as any);
+              return;
             }
 
             callback({
@@ -238,14 +282,9 @@ class FirebaseMock {
       const updatedUser = { ...user, ...updates };
       this.users.set(uid, updatedUser);
 
-      if (db) {
-        try {
-          const userDocRef = doc(db, 'users', uid);
-          await updateDoc(userDocRef, updates);
-        } catch (firestoreError: unknown) {
-          const msg = firestoreError instanceof Error ? firestoreError.message : String(firestoreError);
-          console.warn('Firestore update failed, using local storage:', msg);
-        }
+      if (db && USE_FIRESTORE_DATA) {
+        const userDocRef = doc(db, 'users', uid);
+        await updateDoc(userDocRef, updates);
       }
 
       try {
@@ -264,109 +303,197 @@ class FirebaseMock {
     }
   }
 
-  async createBooking(booking: Booking) {
-    const withReschedule = { ...booking, rescheduleCount: booking.rescheduleCount ?? 0, createdAt: Date.now() } as Booking;
+  async getBarberDaySlots(barberUid: string, date: string): Promise<BarberSlotReservation[]> {
+    if (USE_FIRESTORE_DATA) {
+      const docData = await F.fsGetBarberDaySlots(barberUid, date);
+      const raw = Array.isArray(docData?.reservations) ? docData.reservations : [];
+      return filterActiveReservations(raw);
+    }
+    return FirebaseMock.bookings
+      .filter((b) => (b.barberUid === barberUid || b.barberId === barberUid) && b.date === date && b.status !== 'Rejected')
+      .map((b) => ({
+        bookingId: b.id,
+        startMinute: b.startMinute ?? 600,
+        endMinute: b.endMinute ?? 645,
+        time: b.time,
+        holdExpiresAt: b.holdExpiresAt ?? null,
+      }));
+  }
+
+  /** Shared fixed service catalog per branch (FINAL DECISION: Section 4.B — no barber-specific pricing). */
+  async getServicesForBarber(_barberUid: string, branchId: string): Promise<Array<{ id: string; nameAr: string; nameEn: string; price: number; duration: number }>> {
+    const branchSvcs = branchId ? await this.getBranchServices(branchId).catch(() => []) : [];
+    return branchSvcs.map((s) => ({
+      id: s.id,
+      nameAr: s.nameAr,
+      nameEn: s.nameEn,
+      price: s.price,
+      duration: s.duration && s.duration > 0 ? s.duration : DEFAULT_SERVICE_DURATION_MINUTES,
+    }));
+  }
+
+  async createBooking(booking: Booking): Promise<Booking> {
+    const resolvedBranch = isValidBranchId(booking.branchId)
+      ? booking.branchId.trim()
+      : isValidBranchId(booking.branchName)
+        ? booking.branchName.trim()
+        : '';
+    if (!isValidBranchId(resolvedBranch)) {
+      throw new Error('INVALID_BRANCH');
+    }
+
+    if (USE_FIRESTORE_DATA) {
+      if (!booking.barberUid) {
+        throw new Error('INVALID_BARBER');
+      }
+      const callable = httpsCallable<any, { booking: Booking; idempotent: boolean }>(functions, 'createBooking');
+      const res = await callable({
+        barberUid: booking.barberUid,
+        branchId: resolvedBranch,
+        serviceIds: booking.serviceIds || [],
+        date: booking.date,
+        time: booking.time,
+        paymentMethod: booking.paymentMethod || 'salon',
+        receiptUrl: booking.receiptUrl || '',
+        clientRequestId: booking.clientRequestId,
+      });
+      return res.data.booking;
+    }
+
+    const withReschedule = {
+      ...booking,
+      branchId: resolvedBranch,
+      branchName: resolvedBranch,
+      barberName: booking.barberName || booking.barberId,
+      rescheduleCount: booking.rescheduleCount ?? 0,
+      createdAt: Date.now(),
+    } as Booking;
     const existsIn = (list: Booking[]) =>
       list.some(
         (b) =>
-          b.barberId === booking.barberId &&
+          (b.barberId === booking.barberId || (booking.barberUid && b.barberUid === booking.barberUid)) &&
           b.date === booking.date &&
           b.time === booking.time &&
           b.status !== 'Rejected'
       );
-    if (USE_FIRESTORE_DATA) {
-      const all = await F.fsListBookings();
-      if (existsIn(all)) throw new Error('SLOT_TAKEN');
-      await F.fsSetBooking(withReschedule);
-      return booking.id;
-    }
     if (existsIn(FirebaseMock.bookings)) throw new Error('SLOT_TAKEN');
     FirebaseMock.bookings.push(withReschedule);
-    return booking.id;
+    return withReschedule;
   }
 
-  /** إعادة جدولة موعد: يتطلب أكثر من ساعة قبل الموعد، وألا يكون قد تم استعمال المحاولتين. */
+  /** إعادة جدولة موعد: يتطلب أكثر من ساعة قبل الموعد، ومرة واحدة فقط للزبون عبر الدالة السحابية الموثوقة. */
   async requestReschedule(bookingId: string, newDate: string, newTime: string): Promise<{ ok: boolean; error?: string }> {
-    const apply = (b: Booking, list: Booking[], index: number) => {
-      const count = b.rescheduleCount ?? 0;
-      if (count >= 1) return { ok: false as const, error: 'RESCHEDULE_LIMIT_REACHED' as const };
-      const bookingDateTime = this.getBookingDateTime(b);
-      if (!bookingDateTime) return { ok: false as const, error: 'INVALID_DATE' as const };
-      const now = new Date();
-      const oneHourMs = 60 * 60 * 1000;
-      if (bookingDateTime.getTime() - now.getTime() < oneHourMs) return { ok: false as const, error: 'LESS_THAN_ONE_HOUR' as const };
-      const conflict = list.some(
-        (x) => x.id !== bookingId && x.barberId === b.barberId && x.date === newDate && x.time === newTime && x.status !== 'Rejected'
-      );
-      if (conflict) return { ok: false as const, error: 'SLOT_TAKEN' as const };
-      return {
-        ok: true as const,
-        next: {
-          ...b,
-          date: newDate,
-          time: newTime,
-          status: 'Pending' as BookingStatus,
-          rescheduleCount: count + 1,
-        },
-      };
+    if (USE_FIRESTORE_DATA) {
+      try {
+        const callable = httpsCallable<
+          { bookingId: string; newDate: string; newTime: string },
+          { ok: boolean }
+        >(functions, 'rescheduleBooking');
+        const res = await callable({ bookingId, newDate, newTime });
+        return { ok: Boolean(res.data?.ok) };
+      } catch (err: any) {
+        return { ok: false, error: err?.message || err?.code || 'RESCHEDULE_FAILED' };
+      }
+    }
+
+    const index = FirebaseMock.bookings.findIndex((b) => b.id === bookingId);
+    if (index === -1) return { ok: false, error: 'BOOKING_NOT_FOUND' };
+    const b = FirebaseMock.bookings[index];
+    const count = b.rescheduleCount ?? 0;
+    if (count >= 1) return { ok: false, error: 'RESCHEDULE_LIMIT_REACHED' };
+    const bookingDateTime = this.getBookingDateTime(b);
+    if (!bookingDateTime) return { ok: false, error: 'INVALID_DATE' };
+    if (bookingDateTime.getTime() - Date.now() < 60 * 60 * 1000) return { ok: false, error: 'RESCHEDULE_TOO_LATE' };
+    const conflict = FirebaseMock.bookings.some(
+      (x) => x.id !== bookingId && x.barberId === b.barberId && x.date === newDate && x.time === newTime && x.status !== 'Rejected'
+    );
+    if (conflict) return { ok: false, error: 'SLOT_TAKEN' };
+    FirebaseMock.bookings[index] = {
+      ...b,
+      date: newDate,
+      time: newTime,
+      rescheduleCount: count + 1,
     };
-
-    if (USE_FIRESTORE_DATA) {
-      const list = await F.fsListBookings();
-      const index = list.findIndex((b) => b.id === bookingId);
-      if (index === -1) return { ok: false, error: 'BOOKING_NOT_FOUND' };
-      const r = apply(list[index], list, index);
-      if (!r.ok) return r;
-      if ('next' in r) await F.fsPatchBooking(bookingId, r.next);
-      return { ok: true };
-    }
-
-    const index = FirebaseMock.bookings.findIndex((b) => b.id === bookingId);
-    if (index === -1) return { ok: false, error: 'BOOKING_NOT_FOUND' };
-    const r = apply(FirebaseMock.bookings[index], FirebaseMock.bookings, index);
-    if (!r.ok) return r;
-    if ('next' in r) FirebaseMock.bookings[index] = r.next;
     return { ok: true };
   }
 
-  /** إلغاء حجز (الحلاق أو المدير). */
-  async cancelBooking(bookingId: string): Promise<{ ok: boolean; error?: string }> {
+  /** إلغاء حجز عبر الدالة السحابية الموثوقة (تحرير الموعد ذرياً مع حفظ السجل). */
+  async cancelBooking(bookingId: string, reason?: string): Promise<{ ok: boolean; error?: string }> {
     if (USE_FIRESTORE_DATA) {
-      const list = await F.fsListBookings();
-      const b = list.find((x) => x.id === bookingId);
-      if (!b) return { ok: false, error: 'BOOKING_NOT_FOUND' };
-      await F.fsPatchBooking(bookingId, { status: 'Rejected' });
-      return { ok: true };
+      try {
+        const callable = httpsCallable<{ bookingId: string; reason?: string }, { ok: boolean }>(functions, 'cancelBooking');
+        const res = await callable({ bookingId, ...(reason ? { reason } : {}) });
+        return { ok: Boolean(res.data?.ok) };
+      } catch (err: any) {
+        return { ok: false, error: err?.message || err?.code || 'CANCEL_FAILED' };
+      }
     }
     const index = FirebaseMock.bookings.findIndex((b) => b.id === bookingId);
     if (index === -1) return { ok: false, error: 'BOOKING_NOT_FOUND' };
-    FirebaseMock.bookings[index] = { ...FirebaseMock.bookings[index], status: 'Rejected' };
+    FirebaseMock.bookings[index] = { ...FirebaseMock.bookings[index], status: 'Rejected', cancellationReason: reason };
     return { ok: true };
   }
 
-  /** الحلاق يضيف حجزاً يدوياً (اسم، جوال، خدمة، تاريخ، وقت). */
+  /** الحلاق أو المدير يضيف حجزاً يدوياً (Walk-in) عبر الدالة السحابية الموثوقة وبأسعار الكتالوج. */
   async createBookingByBarber(params: {
     barberId: string;
+    barberUid?: string;
+    barberName?: string;
     branchName: string;
     userName: string;
     userPhone?: string;
     service: string;
+    serviceIds?: string[];
     date: string;
     time: string;
+    paymentMethod?: 'salon' | 'transfer';
     amount?: number;
   }): Promise<{ ok: boolean; id?: string; error?: string }> {
+    if (USE_FIRESTORE_DATA) {
+      if (!params.barberUid) {
+        return { ok: false, error: 'INVALID_BARBER' };
+      }
+      const serviceIds = Array.isArray(params.serviceIds) && params.serviceIds.length > 0
+        ? params.serviceIds
+        : [];
+      if (serviceIds.length === 0) {
+        return { ok: false, error: 'INVALID_SERVICE' };
+      }
+      try {
+        const callable = httpsCallable<any, { booking: Booking; idempotent: boolean }>(functions, 'createStaffBooking');
+        const res = await callable({
+          barberUid: params.barberUid,
+          branchId: params.branchName,
+          serviceIds,
+          date: params.date,
+          time: params.time,
+          customerName: params.userName,
+          customerPhone: params.userPhone || '',
+          paymentMethod: params.paymentMethod || 'salon',
+        });
+        return { ok: true, id: res.data?.booking?.id };
+      } catch (err: any) {
+        return { ok: false, error: err?.message || err?.code || 'STAFF_BOOKING_FAILED' };
+      }
+    }
+
     const id = 'booking_' + Date.now();
-    const userId = 'guest_' + Date.now();
+    const userId = 'walk-in';
     const booking: Booking = {
       id,
       userId,
       userName: params.userName,
       barberId: params.barberId,
+      barberUid: params.barberUid,
+      barberName: params.barberName || params.barberId,
       branchName: params.branchName,
+      branchId: params.branchName,
       service: params.service,
+      serviceIds: params.serviceIds,
       date: params.date,
       time: params.time,
       status: 'Approved',
+      isWalkIn: true,
       amount: params.amount ?? 0,
       createdAt: Date.now(),
       userPhone: params.userPhone,
@@ -374,44 +501,40 @@ class FirebaseMock {
     const conflictCheck = (list: Booking[]) =>
       list.some(
         (b) =>
-          b.barberId === params.barberId &&
+          (b.barberId === params.barberId || (params.barberUid && b.barberUid === params.barberUid)) &&
           b.date === params.date &&
           b.time === params.time &&
           b.status !== 'Rejected'
       );
-    if (USE_FIRESTORE_DATA) {
-      const all = await F.fsListBookings();
-      if (conflictCheck(all)) return { ok: false, error: 'SLOT_TAKEN' };
-      await F.fsSetBooking(booking);
-      return { ok: true, id };
-    }
     if (conflictCheck(FirebaseMock.bookings)) return { ok: false, error: 'SLOT_TAKEN' };
     FirebaseMock.bookings.push(booking);
     return { ok: true, id };
   }
 
-  /** مدير الصالة يغيّر موعد حجز (الزبون يُعتبر مُبلّغاً). */
-  async adminRescheduleBooking(bookingId: string, newDate: string, newTime: string): Promise<{ ok: boolean; error?: string }> {
+  /** مدير الصالة أو الحلاق يغيّر موعد حجز (أو يقترح موعداً بديلاً) عبر الدالة السحابية الموثوقة. */
+  async adminRescheduleBooking(
+    bookingId: string,
+    newDate: string,
+    newTime: string,
+    options?: { proposeAlternative?: boolean; reason?: string }
+  ): Promise<{ ok: boolean; error?: string }> {
     if (USE_FIRESTORE_DATA) {
-      const list = await F.fsListBookings();
-      const index = list.findIndex((b) => b.id === bookingId);
-      if (index === -1) return { ok: false, error: 'BOOKING_NOT_FOUND' };
-      const b = list[index];
-      const conflict = list.some(
-        (x) =>
-          x.id !== bookingId &&
-          x.barberId === b.barberId &&
-          x.date === newDate &&
-          x.time === newTime &&
-          x.status !== 'Rejected'
-      );
-      if (conflict) return { ok: false, error: 'SLOT_TAKEN' };
-      await F.fsPatchBooking(bookingId, {
-        date: newDate,
-        time: newTime,
-        rescheduledByAdminAt: Date.now(),
-      });
-      return { ok: true };
+      try {
+        const callable = httpsCallable<
+          { bookingId: string; newDate: string; newTime: string; proposeAlternative?: boolean; reason?: string },
+          { ok: boolean }
+        >(functions, 'rescheduleBooking');
+        const res = await callable({
+          bookingId,
+          newDate,
+          newTime,
+          ...(options?.proposeAlternative ? { proposeAlternative: true } : {}),
+          ...(options?.reason ? { reason: options.reason } : {}),
+        });
+        return { ok: Boolean(res.data?.ok) };
+      } catch (err: any) {
+        return { ok: false, error: err?.message || err?.code || 'RESCHEDULE_FAILED' };
+      }
     }
     const index = FirebaseMock.bookings.findIndex((b) => b.id === bookingId);
     if (index === -1) return { ok: false, error: 'BOOKING_NOT_FOUND' };
@@ -434,14 +557,37 @@ class FirebaseMock {
     return { ok: true };
   }
 
-  /** تسجيل تقييم الزبون بعد انتهاء الموعد */
+  /** الزبون يؤكد موعداً بديلاً مقترحاً من الموظف. */
+  async confirmAlternativeReschedule(bookingId: string): Promise<{ ok: boolean; error?: string }> {
+    if (USE_FIRESTORE_DATA) {
+      try {
+        const callable = httpsCallable<{ bookingId: string; confirmAlternative: true }, { ok: boolean }>(
+          functions,
+          'rescheduleBooking'
+        );
+        const res = await callable({ bookingId, confirmAlternative: true });
+        return { ok: Boolean(res.data?.ok) };
+      } catch (err: any) {
+        return { ok: false, error: err?.message || err?.code || 'CONFIRM_FAILED' };
+      }
+    }
+    return { ok: true };
+  }
+
+  /** تسجيل تقييم الزبون بعد اكتمال الخدمة عبر الدالة السحابية الموثوقة */
   async updateBookingRating(bookingId: string, rating: number, ratingComment?: string): Promise<{ ok: boolean; error?: string }> {
     const r = Math.min(5, Math.max(1, Math.round(rating)));
     if (USE_FIRESTORE_DATA) {
-      const list = await F.fsListBookings();
-      if (!list.some((b) => b.id === bookingId)) return { ok: false, error: 'BOOKING_NOT_FOUND' };
-      await F.fsPatchBooking(bookingId, { rating: r, ratingComment: ratingComment ?? undefined });
-      return { ok: true };
+      try {
+        const callable = httpsCallable<{ bookingId: string; rating: number; comment?: string }, { ok: boolean }>(
+          functions,
+          'submitBookingReview'
+        );
+        const res = await callable({ bookingId, rating: r, comment: ratingComment || '' });
+        return { ok: Boolean(res.data?.ok) };
+      } catch (err: any) {
+        return { ok: false, error: err?.message || err?.code || 'REVIEW_FAILED' };
+      }
     }
     const index = FirebaseMock.bookings.findIndex((b) => b.id === bookingId);
     if (index === -1) return { ok: false, error: 'BOOKING_NOT_FOUND' };
@@ -529,21 +675,69 @@ class FirebaseMock {
     return d;
   }
 
-  async getBookings(userId?: string, barberName?: string): Promise<Booking[]> {
+  async getBookings(userId?: string, barberName?: string, branchName?: string, barberUid?: string): Promise<Booking[]> {
     if (USE_FIRESTORE_DATA) {
-      const all = await F.fsListBookings();
-      if (barberName) return all.filter((b) => b.barberId === barberName);
-      if (userId) return all.filter((b) => b.userId === userId);
-      return all;
+      if (userId) return F.fsListBookingsForUser(userId);
+      if (branchName && barberUid) {
+        return F.fsListBookingsForBarber(branchName, barberUid);
+      }
+      if (branchName) {
+        const list = await F.fsListBookingsForBranch(branchName);
+        if (barberName) {
+          return list.filter((b) => b.barberId === barberName || b.barberName === barberName);
+        }
+        return list;
+      }
+      const currentUid = auth?.currentUser?.uid;
+      if (currentUid) {
+        const tokenResult = await auth!.currentUser!.getIdTokenResult().catch(() => null);
+        const claimRole = tokenResult?.claims?.role as string | undefined;
+        const claimBranch = tokenResult?.claims?.branchId as string | undefined;
+        if (claimRole === 'owner') {
+          const all = await F.fsListBookings();
+          return barberName ? all.filter((b) => b.barberId === barberName || b.barberName === barberName) : all;
+        }
+        if ((claimRole === 'branch_manager' || claimRole === 'admin' || claimRole === 'barber') && claimBranch) {
+          const list = await F.fsListBookingsForBranch(claimBranch);
+          if (barberUid || barberName) {
+            return list.filter(
+              (b) =>
+                (barberUid && b.barberUid === barberUid) ||
+                (barberName && (b.barberId === barberName || b.barberName === barberName))
+            );
+          }
+          return list;
+        }
+        const own = await F.fsListBookingsForUser(currentUid);
+        return barberName ? own.filter((b) => b.barberId === barberName || b.barberName === barberName) : own;
+      }
+      return [];
+    }
+    if (branchName) {
+      const list = FirebaseMock.bookings.filter((b) => b.branchName === branchName);
+      if (barberUid || barberName) {
+        return list.filter(
+          (b) =>
+            (barberUid && b.barberUid === barberUid) ||
+            (barberName && (b.barberId === barberName || b.barberName === barberName))
+        );
+      }
+      return list;
     }
     if (barberName) return FirebaseMock.bookings.filter((b) => b.barberId === barberName);
     if (userId) return FirebaseMock.bookings.filter((b) => b.userId === userId);
     return [...FirebaseMock.bookings];
   }
 
-  async updateBookingStatus(id: string, status: BookingStatus) {
+  async updateBookingStatus(id: string, status: BookingStatus, reason?: string) {
     if (USE_FIRESTORE_DATA) {
-      await F.fsPatchBooking(id, { status });
+      const action = status === 'Approved' ? 'approve' : status === 'Rejected' ? 'reject' : null;
+      if (!action) return;
+      const callable = httpsCallable<{ bookingId: string; action: 'approve' | 'reject'; reason?: string }, { ok: boolean }>(
+        functions,
+        'updateBookingStatus'
+      );
+      await callable({ bookingId: id, action, ...(reason ? { reason } : {}) });
       return;
     }
     const index = FirebaseMock.bookings.findIndex((x) => x.id === id);
@@ -552,29 +746,67 @@ class FirebaseMock {
     }
   }
 
+  async verifyBookingPayment(bookingId: string): Promise<{ ok: boolean; error?: string }> {
+    if (USE_FIRESTORE_DATA) {
+      try {
+        const callable = httpsCallable<{ bookingId: string; action: 'verify_payment' }, { ok: boolean }>(
+          functions,
+          'updateBookingStatus'
+        );
+        const res = await callable({ bookingId, action: 'verify_payment' });
+        return { ok: Boolean(res.data?.ok) };
+      } catch (err: any) {
+        return { ok: false, error: err?.message || err?.code || 'VERIFY_PAYMENT_FAILED' };
+      }
+    }
+    const index = FirebaseMock.bookings.findIndex((x) => x.id === bookingId);
+    if (index !== -1) {
+      FirebaseMock.bookings[index] = { ...FirebaseMock.bookings[index], paymentStatus: 'verified' };
+    }
+    return { ok: true };
+  }
+
   async compressAndUploadReceipt(file: File): Promise<string> {
+    const MAX_BYTES = 10 * 1024 * 1024;
+    if (file.size > MAX_BYTES) {
+      throw new Error('RECEIPT_TOO_LARGE');
+    }
+    const validType = file.type.startsWith('image/') || file.type === 'application/pdf';
+    if (!validType) {
+      throw new Error('INVALID_RECEIPT_FILE_TYPE');
+    }
     if (IS_DEMO_FIREBASE) {
       return URL.createObjectURL(file);
     }
-
-    if (storage) {
-      const uid = auth?.currentUser?.uid || 'anonymous';
-      const safeName = file.name.replace(/[^a-zA-Z0-9._-]/g, '_');
-      const path = `receipts/${uid}/${Date.now()}_${safeName}`;
-      try {
-        const r = ref(storage, path);
-        await uploadBytes(r, file, {
-          contentType: file.type || 'application/octet-stream',
-          customMetadata: { uploadedBy: uid },
-        });
-        const url = await getDownloadURL(r);
-        return url;
-      } catch {
-        return URL.createObjectURL(file);
-      }
+    if (!storage || !auth?.currentUser?.uid) {
+      throw new Error('STORAGE_UNAVAILABLE');
     }
+    const uid = auth.currentUser.uid;
+    const safeName = file.name.replace(/[^a-zA-Z0-9._-]/g, '_');
+    const path = `receipts/${uid}/${Date.now()}_${safeName}`;
+    const r = ref(storage, path);
+    await uploadBytes(r, file, {
+      contentType: file.type,
+      customMetadata: { uploadedBy: uid },
+    });
+    return await getDownloadURL(r);
+  }
 
-    return URL.createObjectURL(file);
+  async uploadUserAvatar(uid: string, file: File): Promise<string> {
+    const MAX_BYTES = 5 * 1024 * 1024;
+    if (file.size > MAX_BYTES) {
+      throw new Error('AVATAR_TOO_LARGE');
+    }
+    if (!file.type.startsWith('image/')) {
+      throw new Error('INVALID_AVATAR_TYPE');
+    }
+    if (IS_DEMO_FIREBASE || !storage) {
+      return URL.createObjectURL(file);
+    }
+    const safeName = file.name.replace(/[^a-zA-Z0-9._-]/g, '_');
+    const r = ref(storage, `avatars/${uid}/${Date.now()}_${safeName}`);
+    await uploadBytes(r, file, { contentType: file.type });
+    return await getDownloadURL(r);
   }
 
   // طريقة مساعدة للاختبار: الحصول على مستخدم حسب الدور
@@ -586,30 +818,247 @@ class FirebaseMock {
     return users.find(u => u.role === role) || null;
   }
 
-  async getBarbers(): Promise<User[]> {
+  async getBarbers(branchId?: string): Promise<User[]> {
     if (USE_FIRESTORE_DATA && db) {
-      const q = query(collection(db, 'users'), where('role', '==', 'barber'));
+      const q = branchId
+        ? query(collection(db, 'users'), where('role', '==', 'barber'), where('branchId', '==', branchId))
+        : query(collection(db, 'users'), where('role', '==', 'barber'));
       const snap = await getDocs(q);
-      return snap.docs.map((d) => d.data() as User);
+      return snap.docs.map((d) => {
+        const data = d.data() as User;
+        return { ...data, uid: data.uid || d.id };
+      });
     }
-    return Array.from(this.users.values()).filter((u) => u.role === 'barber');
+    return Array.from(this.users.values()).filter(
+      (u) => u.role === 'barber' && (!branchId || u.branchId === branchId)
+    );
+  }
+
+  /** Owner-only listing of registered user accounts for role assignment via `setUserRole`. */
+  async getAllUsers(): Promise<User[]> {
+    if (USE_FIRESTORE_DATA && db) {
+      const snap = await getDocs(collection(db, 'users'));
+      return snap.docs.map((d) => {
+        const data = d.data() as User;
+        return { ...data, uid: data.uid || d.id };
+      });
+    }
+    return Array.from(this.users.values());
+  }
+
+  /** Customer-safe active barbers read strictly from `publicBarbers` projection (never private `users`). */
+  async getActiveBarbers(branchId?: string): Promise<PublicBarber[]> {
+    if (USE_FIRESTORE_DATA) {
+      const docs = await F.fsListPublicBarbers(branchId);
+      return docs
+        .map((d) => mapPublicBarberDocToPublicBarber(d))
+        .filter((b): b is PublicBarber => b !== null);
+    }
+    const raw = await this.getBarbers(branchId);
+    return raw
+      .map((u) => mapUserToPublicBarber(u))
+      .filter((b): b is PublicBarber => b !== null);
+  }
+
+  /** Customer-safe branch list sourced from Firestore `branchSettings` (fallback to configured `branchCatalog` IDs). */
+  async getPublicBranches(): Promise<PublicBranch[]> {
+    if (USE_FIRESTORE_DATA) {
+      const settingsList = await F.fsListBranchSettings();
+      const mapped = settingsList
+        .map((s) => mapBranchSettingsToPublicBranch(s))
+        .filter((b): b is PublicBranch => b !== null);
+      if (mapped.length > 0) {
+        return mapped;
+      }
+      const catalogIds = await F.fsListBranchCatalogIds();
+      return catalogIds
+        .filter((id) => isValidBranchId(id))
+        .map((id) => ({
+          id,
+          branchId: id,
+          name: id,
+          location: '',
+          image: DEFAULT_BRANCH_IMAGE,
+        }));
+    }
+
+    return [
+      { id: 'Olaya Main', branchId: 'Olaya Main', name: 'Olaya Main', location: 'الرياض، شارع العليا', image: DEFAULT_BRANCH_IMAGE },
+      { id: 'Tahlia Branch', branchId: 'Tahlia Branch', name: 'Tahlia Branch', location: 'الرياض، شارع التحلية', image: 'https://images.unsplash.com/photo-1503951914875-452162b0f3f1?auto=format&fit=crop&q=80' },
+      { id: 'Nakheel Mall', branchId: 'Nakheel Mall', name: 'Nakheel Mall', location: 'الرياض، النخيل مول', image: 'https://images.unsplash.com/photo-1599351473299-d8395069d2a1?auto=format&fit=crop&q=80' },
+    ];
   }
 
   async updateBarber(uid: string, patch: { branchId?: string; disabled?: boolean }): Promise<boolean> {
-    const user = this.users.get(uid);
-    if (USE_FIRESTORE_DATA && db && !user) {
-      const ref = doc(db, 'users', uid);
-      const snap = await getDoc(ref);
-      if (!snap.exists()) return false;
-      await updateDoc(ref, patch);
+    if (USE_FIRESTORE_DATA && db) {
+      // Branch reassignment MUST go through `setUserRole` so Auth Custom Claims stay synchronized
+      if (patch.branchId !== undefined) {
+        const callable = httpsCallable<
+          { targetUid: string; role: 'barber'; branchId: string },
+          { success: boolean }
+        >(functions, 'setUserRole');
+        await callable({ targetUid: uid, role: 'barber', branchId: patch.branchId });
+      }
+      if (patch.disabled !== undefined) {
+        await updateDoc(doc(db, 'users', uid), { disabled: patch.disabled });
+      }
+      const cached = this.users.get(uid);
+      if (cached) this.users.set(uid, { ...cached, ...patch });
       return true;
     }
+    const user = this.users.get(uid);
     if (!user) return false;
     this.users.set(uid, { ...user, ...patch });
-    if (USE_FIRESTORE_DATA && db) {
-      await updateDoc(doc(db, 'users', uid), patch);
-    }
     return true;
+  }
+
+  async setUserRole(targetUid: string, role: 'owner' | 'branch_manager' | 'barber' | 'customer', branchId?: string | null): Promise<{ ok: boolean; error?: string }> {
+    if (!USE_FIRESTORE_DATA) return { ok: true };
+    try {
+      const callable = httpsCallable<
+        { targetUid: string; role: string; branchId?: string | null },
+        { success: boolean }
+      >(functions, 'setUserRole');
+      const res = await callable({ targetUid, role, branchId: branchId ?? null });
+      return { ok: Boolean(res.data?.success) };
+    } catch (err: any) {
+      return { ok: false, error: err?.message || err?.code || 'SET_ROLE_FAILED' };
+    }
+  }
+
+  async markBookingCompleted(bookingId: string): Promise<{ ok: boolean; error?: string }> {
+    if (!USE_FIRESTORE_DATA) {
+      const idx = FirebaseMock.bookings.findIndex((b) => b.id === bookingId);
+      if (idx !== -1) FirebaseMock.bookings[idx] = { ...FirebaseMock.bookings[idx], status: 'Completed' };
+      return { ok: true };
+    }
+    try {
+      const callable = httpsCallable<{ bookingId: string; action: 'complete' }, { ok: boolean }>(
+        functions,
+        'updateBookingStatus'
+      );
+      const res = await callable({ bookingId, action: 'complete' });
+      return { ok: Boolean(res.data?.ok) };
+    } catch (err: any) {
+      return { ok: false, error: err?.message || err?.code || 'COMPLETE_FAILED' };
+    }
+  }
+
+  async setBarberUnavailability(params: { returnEarly?: boolean; startUtcMs?: number; endUtcMs?: number; reason?: string }): Promise<{ ok: boolean; conflicts?: any[]; error?: string }> {
+    if (!USE_FIRESTORE_DATA) return { ok: true, conflicts: [] };
+    try {
+      const callable = httpsCallable<any, { ok: boolean; conflicts?: any[] }>(functions, 'setBarberUnavailability');
+      const res = await callable(params);
+      return { ok: Boolean(res.data?.ok), conflicts: res.data?.conflicts || [] };
+    } catch (err: any) {
+      return { ok: false, error: err?.message || err?.code || 'UNAVAILABILITY_FAILED' };
+    }
+  }
+
+  async getBarberAvailabilityDoc(barberUid: string): Promise<BarberAvailability | null> {
+    if (USE_FIRESTORE_DATA) return F.fsGetBarberAvailabilityDoc(barberUid);
+    return FirebaseMock.barberAvailability.find((a) => a.barberUid === barberUid || a.barberId === barberUid) || null;
+  }
+
+  async manageBranchClosure(params: {
+    action: 'create' | 'update' | 'delete';
+    closureId?: string;
+    branchIds?: string[];
+    date?: string;
+    isFullDay?: boolean;
+    startTime?: string;
+    endTime?: string;
+    title?: string;
+    reason?: string;
+    type?: 'holiday' | 'exceptional';
+  }): Promise<{ ok: boolean; cancelledCount?: number; error?: string }> {
+    if (!USE_FIRESTORE_DATA) return { ok: true, cancelledCount: 0 };
+    try {
+      const callable = httpsCallable<any, { ok: boolean; cancelledCount?: number }>(functions, 'manageBranchClosure');
+      const res = await callable(params);
+      return { ok: Boolean(res.data?.ok), cancelledCount: res.data?.cancelledCount };
+    } catch (err: any) {
+      return { ok: false, error: err?.message || err?.code || 'CLOSURE_FAILED' };
+    }
+  }
+
+  async getBranchClosures(branchId?: string): Promise<BranchClosure[]> {
+    if (USE_FIRESTORE_DATA) return F.fsListBranchClosures(branchId);
+    return [];
+  }
+
+  async requestBookingCancellation(bookingId: string, reason?: string): Promise<{ ok: boolean; error?: string }> {
+    if (!USE_FIRESTORE_DATA) return { ok: true };
+    try {
+      const callable = httpsCallable<{ bookingId: string; reason?: string }, { ok: boolean }>(
+        functions,
+        'requestBookingCancellation'
+      );
+      const res = await callable({ bookingId, reason });
+      return { ok: Boolean(res.data?.ok) };
+    } catch (err: any) {
+      return { ok: false, error: err?.message || err?.code || 'CANCEL_REQUEST_FAILED' };
+    }
+  }
+
+  async respondToCancellationRequest(bookingId: string, decision: 'approve' | 'reject', reason?: string): Promise<{ ok: boolean; error?: string }> {
+    if (!USE_FIRESTORE_DATA) return { ok: true };
+    try {
+      const callable = httpsCallable<{ bookingId: string; decision: 'approve' | 'reject'; reason?: string }, { ok: boolean }>(
+        functions,
+        'respondToCancellationRequest'
+      );
+      const res = await callable({ bookingId, decision, reason });
+      return { ok: Boolean(res.data?.ok) };
+    } catch (err: any) {
+      return { ok: false, error: err?.message || err?.code || 'RESPOND_CANCEL_FAILED' };
+    }
+  }
+
+  async setBarberCustomerBlock(customerUid: string, blocked: boolean, reason?: string, barberUid?: string): Promise<{ ok: boolean; error?: string }> {
+    if (!USE_FIRESTORE_DATA) return { ok: true };
+    try {
+      const callable = httpsCallable<any, { ok: boolean }>(functions, 'setBarberCustomerBlock');
+      const res = await callable({ customerUid, blocked, reason, ...(barberUid ? { barberUid } : {}) });
+      return { ok: Boolean(res.data?.ok) };
+    } catch (err: any) {
+      return { ok: false, error: err?.message || err?.code || 'BLOCK_FAILED' };
+    }
+  }
+
+  async getBarberBlocks(barberUid: string): Promise<BarberBlock[]> {
+    if (USE_FIRESTORE_DATA) return F.fsListBarberBlocks(barberUid);
+    return [];
+  }
+
+  async getBarberReviews(barberUid: string): Promise<BarberReview[]> {
+    if (USE_FIRESTORE_DATA) return F.fsListBarberReviews(barberUid);
+    return [];
+  }
+
+  async getUserNotifications(uid: string): Promise<PersistentNotification[]> {
+    if (USE_FIRESTORE_DATA) return F.fsListNotificationsForUser(uid);
+    return [];
+  }
+
+  async markNotificationRead(notifId: string): Promise<void> {
+    if (USE_FIRESTORE_DATA) await F.fsMarkNotificationRead(notifId);
+  }
+
+  async getRefunds(branchId?: string): Promise<RefundRecord[]> {
+    if (USE_FIRESTORE_DATA) return F.fsListRefunds(branchId);
+    return [];
+  }
+
+  async recordManualRefund(params: { refundId: string; amount: number; date: string; method: string; reference?: string; notes?: string }): Promise<{ ok: boolean; error?: string }> {
+    if (!USE_FIRESTORE_DATA) return { ok: true };
+    try {
+      const callable = httpsCallable<any, { ok: boolean }>(functions, 'recordManualRefund');
+      const res = await callable(params);
+      return { ok: Boolean(res.data?.ok) };
+    } catch (err: any) {
+      return { ok: false, error: err?.message || err?.code || 'REFUND_FAILED' };
+    }
   }
 
   // دوال المالية
@@ -631,12 +1080,12 @@ class FirebaseMock {
   async getFinancialRecords(branchId?: string, startDate?: string, endDate?: string): Promise<FinancialRecord[]> {
     let records: FinancialRecord[];
     if (USE_FIRESTORE_DATA) {
-      records = await F.fsListFinancialRecords();
+      records = await F.fsListFinancialRecords(branchId);
     } else {
       records = [...FirebaseMock.financialRecords];
-    }
-    if (branchId) {
-      records = records.filter((r) => r.branchId === branchId);
+      if (branchId) {
+        records = records.filter((r) => r.branchId === branchId);
+      }
     }
     if (startDate) {
       records = records.filter((r) => r.date >= startDate);
@@ -647,7 +1096,7 @@ class FirebaseMock {
     return records.sort((a, b) => b.createdAt - a.createdAt);
   }
 
-  async getBarberRevenue(barberId: string, period: 'day' | 'week' | 'month' = 'month'): Promise<number> {
+  async getBarberRevenue(barberId: string, period: 'day' | 'week' | 'month' = 'month', branchId?: string, barberName?: string): Promise<number> {
     const now = new Date();
     let startDate: Date;
     if (period === 'day') {
@@ -658,11 +1107,23 @@ class FirebaseMock {
     } else {
       startDate = new Date(now.getFullYear(), now.getMonth(), 1);
     }
-    const startDateStr = startDate.toISOString().split('T')[0];
+    const startDateStr =
+      period === 'day'
+        ? getIstanbulTodayIso()
+        : period === 'week'
+          ? getIstanbulDateOffsetIso(-7)
+          : `${getIstanbulTodayIso().slice(0, 8)}01`;
 
-    const allBookings = USE_FIRESTORE_DATA ? await F.fsListBookings() : FirebaseMock.bookings;
+    const allBookings = USE_FIRESTORE_DATA
+      ? branchId
+        ? await F.fsListBookingsForBarber(branchId, barberId)
+        : await this.getBookings(undefined, barberName, branchId, barberId)
+      : FirebaseMock.bookings;
     const bookings = allBookings.filter(
-      (b) => b.barberId === barberId && b.status === 'Approved' && b.date >= startDateStr
+      (b) =>
+        (b.barberUid === barberId || b.barberId === barberId || (barberName && b.barberId === barberName)) &&
+        (b.status === 'Approved' || b.status === 'Completed') &&
+        b.date >= startDateStr
     );
     return bookings.reduce((sum, b) => sum + b.amount, 0);
   }
@@ -673,24 +1134,26 @@ class FirebaseMock {
     profit: number;
     profitMargin: number;
   }> {
-    const now = new Date();
-    let startDate: Date;
-    if (period === 'day') {
-      startDate = new Date(now.getFullYear(), now.getMonth(), now.getDate());
-    } else if (period === 'week') {
-      startDate = new Date(now);
-      startDate.setDate(now.getDate() - 7);
-    } else {
-      startDate = new Date(now.getFullYear(), now.getMonth(), 1);
-    }
-    const startDateStr = startDate.toISOString().split('T')[0];
+    const startDateStr =
+      period === 'day'
+        ? getIstanbulTodayIso()
+        : period === 'week'
+          ? getIstanbulDateOffsetIso(-7)
+          : `${getIstanbulTodayIso().slice(0, 8)}01`;
 
-    const records = await this.getFinancialRecords(branchId, startDateStr);
-    const revenue = records
-      .filter(r => r.type === 'revenue')
+    const [records, branchBookings] = await Promise.all([
+      this.getFinancialRecords(branchId, startDateStr),
+      this.getBookings(undefined, undefined, branchId),
+    ]);
+    const manualRevenue = records
+      .filter((r) => r.type === 'revenue')
       .reduce((sum, r) => sum + r.amount, 0);
+    const bookingRevenue = branchBookings
+      .filter((b) => (b.status === 'Approved' || b.status === 'Completed') && b.date >= startDateStr)
+      .reduce((sum, b) => sum + (b.amount || 0), 0);
+    const revenue = bookingRevenue + manualRevenue;
     const expenses = records
-      .filter(r => r.type === 'expense')
+      .filter((r) => r.type === 'expense')
       .reduce((sum, r) => sum + r.amount, 0);
     const profit = revenue - expenses;
     const profitMargin = revenue > 0 ? (profit / revenue) * 100 : 0;
@@ -707,7 +1170,11 @@ class FirebaseMock {
     totalRevenue: number;
     acceptanceRate: number;
   }>> {
-    const allB = USE_FIRESTORE_DATA ? await F.fsListBookings() : FirebaseMock.bookings;
+    const allB = USE_FIRESTORE_DATA
+      ? branchId
+        ? await F.fsListBookingsForBranch(branchId)
+        : await F.fsListBookings()
+      : FirebaseMock.bookings;
     const bookings = branchId ? allB.filter((b) => b.branchName === branchId) : allB;
 
     const barberMap = new Map<string, {
@@ -763,16 +1230,14 @@ class FirebaseMock {
     }
   }
 
-  async getSalaries(branchId?: string): Promise<Salary[]> {
+  async getSalaries(branchId?: string, barberUid?: string): Promise<Salary[]> {
     if (USE_FIRESTORE_DATA) {
-      let list = await F.fsListSalaries();
-      if (branchId) list = list.filter((s) => s.branchId === branchId);
-      return list;
+      return F.fsListSalaries(branchId, barberUid);
     }
-    if (branchId) {
-      return FirebaseMock.salaries.filter((s) => s.branchId === branchId);
-    }
-    return [...FirebaseMock.salaries];
+    let list = [...FirebaseMock.salaries];
+    if (branchId) list = list.filter((s) => s.branchId === branchId);
+    if (barberUid) list = list.filter((s) => s.barberUid === barberUid || s.barberId === barberUid);
+    return list;
   }
 
   // ========== ميزات الزبون ==========
@@ -886,18 +1351,8 @@ class FirebaseMock {
 
   async applyReferralCode(code: string, newUserId: string): Promise<{ ok: boolean; error?: string }> {
     if (USE_FIRESTORE_DATA) {
-      const all = await F.fsListReferrals();
-      const referral = all.find((r) => r.referralCode === code);
-      if (!referral) return { ok: false, error: 'INVALID_CODE' };
-      if (referral.userId === newUserId) return { ok: false, error: 'SELF_REFERRAL' };
-      if (referral.referredUsers.includes(newUserId)) return { ok: false, error: 'ALREADY_USED' };
-      const next: Referral = {
-        ...referral,
-        referredUsers: [...referral.referredUsers, newUserId],
-        rewardsEarned: referral.rewardsEarned + 50,
-      };
-      await F.fsSetReferral(next);
-      return { ok: true };
+      // Referrals are user-scoped; cross-user referral redemption requires a trusted backend function.
+      return { ok: false, error: 'REFERRAL_REQUIRES_BACKEND' };
     }
     const referral = FirebaseMock.referrals.find((r) => r.referralCode === code);
     if (!referral) return { ok: false, error: 'INVALID_CODE' };
@@ -965,8 +1420,19 @@ class FirebaseMock {
 
   // ========== ميزات الحلاق ==========
 
-  async setBarberAvailability(barberId: string, status: AvailabilityStatus): Promise<boolean> {
-    const availability: BarberAvailability = { barberId, status, updatedAt: Date.now() };
+  async setBarberAvailability(
+    barberId: string,
+    status: AvailabilityStatus,
+    meta?: { barberName?: string; branchId?: string }
+  ): Promise<boolean> {
+    const availability: BarberAvailability = {
+      barberId,
+      barberUid: barberId,
+      barberName: meta?.barberName,
+      branchId: meta?.branchId,
+      status,
+      updatedAt: Date.now(),
+    };
     if (USE_FIRESTORE_DATA) {
       await F.fsSetBarberAvailability(availability);
       return true;
@@ -980,17 +1446,35 @@ class FirebaseMock {
     return true;
   }
 
-  async getBarberAvailability(barberId: string): Promise<AvailabilityStatus> {
+  async getBarberAvailability(barberId: string, fallbackName?: string): Promise<AvailabilityStatus> {
     if (USE_FIRESTORE_DATA) {
       const a = await F.fsGetBarberAvailability(barberId);
-      return a?.status || 'available';
+      if (a) return a.status;
+      if (fallbackName && fallbackName !== barberId) {
+        const legacy = await F.fsGetBarberAvailability(fallbackName);
+        if (legacy) return legacy.status;
+      }
+      return 'available';
     }
-    const availability = FirebaseMock.barberAvailability.find((a) => a.barberId === barberId);
+    const availability = FirebaseMock.barberAvailability.find(
+      (a) => a.barberId === barberId || (fallbackName && a.barberId === fallbackName)
+    );
     return availability?.status || 'available';
   }
 
-  async setWorkingHours(barberId: string, hours: WorkingHours['days']): Promise<boolean> {
-    const workingHours: WorkingHours = { barberId, days: hours, updatedAt: Date.now() };
+  async setWorkingHours(
+    barberId: string,
+    hours: WorkingHours['days'],
+    meta?: { barberName?: string; branchId?: string }
+  ): Promise<boolean> {
+    const workingHours: WorkingHours = {
+      barberId,
+      barberUid: barberId,
+      barberName: meta?.barberName,
+      branchId: meta?.branchId,
+      days: hours,
+      updatedAt: Date.now(),
+    };
     if (USE_FIRESTORE_DATA) {
       await F.fsSetWorkingHours(workingHours);
       return true;
@@ -1004,16 +1488,37 @@ class FirebaseMock {
     return true;
   }
 
-  async getWorkingHours(barberId: string): Promise<WorkingHours | null> {
+  async getWorkingHours(barberId: string, fallbackName?: string): Promise<WorkingHours | null> {
     if (USE_FIRESTORE_DATA) {
-      return F.fsGetWorkingHours(barberId);
+      const w = await F.fsGetWorkingHours(barberId);
+      if (w) return w;
+      if (fallbackName && fallbackName !== barberId) {
+        return F.fsGetWorkingHours(fallbackName);
+      }
+      return null;
     }
-    return FirebaseMock.workingHours.find((w) => w.barberId === barberId) || null;
+    return FirebaseMock.workingHours.find((w) => w.barberId === barberId || (fallbackName && w.barberId === fallbackName)) || null;
   }
 
-  async addCustomerNote(barberId: string, userId: string, userName: string, note: string): Promise<CustomerNote> {
+  async addCustomerNote(
+    barberId: string,
+    userId: string,
+    userName: string,
+    note: string,
+    meta?: { barberName?: string; branchId?: string }
+  ): Promise<CustomerNote> {
     const id = 'note_' + Date.now();
-    const newNote: CustomerNote = { id, barberId, userId, userName, note, createdAt: Date.now() };
+    const newNote: CustomerNote = {
+      id,
+      barberId,
+      barberUid: barberId,
+      barberName: meta?.barberName,
+      branchId: meta?.branchId,
+      userId,
+      userName,
+      note,
+      createdAt: Date.now(),
+    };
     if (USE_FIRESTORE_DATA) {
       await F.fsAddCustomerNote(newNote);
       return newNote;
@@ -1024,11 +1529,11 @@ class FirebaseMock {
 
   async getCustomerNotes(barberId: string, userId?: string): Promise<CustomerNote[]> {
     if (USE_FIRESTORE_DATA) {
-      let notes = (await F.fsListCustomerNotes()).filter((n) => n.barberId === barberId);
+      let notes = await F.fsListCustomerNotes(barberId);
       if (userId) notes = notes.filter((n) => n.userId === userId);
       return notes.sort((a, b) => b.createdAt - a.createdAt);
     }
-    let notes = FirebaseMock.customerNotes.filter((n) => n.barberId === barberId);
+    let notes = FirebaseMock.customerNotes.filter((n) => n.barberUid === barberId || n.barberId === barberId);
     if (userId) notes = notes.filter((n) => n.userId === userId);
     return notes.sort((a, b) => b.createdAt - a.createdAt);
   }
@@ -1044,9 +1549,21 @@ class FirebaseMock {
     return true;
   }
 
-  async addBarberService(barberId: string, service: Omit<BarberService, 'id' | 'barberId' | 'createdAt'>): Promise<BarberService> {
+  async addBarberService(
+    barberId: string,
+    service: Omit<BarberService, 'id' | 'barberId' | 'createdAt'>,
+    meta?: { barberName?: string; branchId?: string }
+  ): Promise<BarberService> {
     const id = 'bsvc_' + Date.now();
-    const newService: BarberService = { ...service, id, barberId, createdAt: Date.now() };
+    const newService: BarberService = {
+      ...service,
+      id,
+      barberId,
+      barberUid: barberId,
+      barberName: meta?.barberName,
+      branchId: meta?.branchId,
+      createdAt: Date.now(),
+    };
     if (USE_FIRESTORE_DATA) {
       await F.fsAddBarberService(newService);
       return newService;
@@ -1057,10 +1574,12 @@ class FirebaseMock {
 
   async getBarberServices(barberId: string): Promise<BarberService[]> {
     if (USE_FIRESTORE_DATA) {
-      const all = await F.fsListBarberServices();
-      return all.filter((s) => s.barberId === barberId && s.isActive);
+      const list = await F.fsListBarberServices(barberId);
+      return list.filter((s) => s.isActive);
     }
-    return FirebaseMock.barberServices.filter((s) => s.barberId === barberId && s.isActive);
+    return FirebaseMock.barberServices.filter(
+      (s) => (s.barberUid === barberId || s.barberId === barberId) && s.isActive
+    );
   }
 
   async updateBarberService(serviceId: string, updates: Partial<Omit<BarberService, 'id' | 'barberId' | 'createdAt'>>): Promise<boolean> {
@@ -1085,9 +1604,21 @@ class FirebaseMock {
     return true;
   }
 
-  async generateBarberReport(barberId: string, period: 'day' | 'week' | 'month', date: string): Promise<BarberReport> {
-    const allBookings = USE_FIRESTORE_DATA ? await F.fsListBookings() : FirebaseMock.bookings;
-    const bookings = allBookings.filter((b) => b.barberId === barberId);
+  async generateBarberReport(
+    barberId: string,
+    period: 'day' | 'week' | 'month',
+    date: string,
+    branchId?: string,
+    barberName?: string
+  ): Promise<BarberReport> {
+    const allBookings = USE_FIRESTORE_DATA
+      ? branchId
+        ? await F.fsListBookingsForBranch(branchId)
+        : await this.getBookings(undefined, barberName, branchId, barberId)
+      : FirebaseMock.bookings;
+    const bookings = allBookings.filter(
+      (b) => b.barberUid === barberId || b.barberId === barberId || (barberName && b.barberId === barberName)
+    );
     const reportDate = new Date(date);
     let filteredBookings: Booking[] = [];
     
@@ -1128,6 +1659,9 @@ class FirebaseMock {
 
     const report: BarberReport = {
       barberId,
+      barberUid: barberId,
+      barberName,
+      branchId,
       period,
       date,
       totalBookings: filteredBookings.length,
@@ -1220,7 +1754,7 @@ class FirebaseMock {
   }
 
   async getCustomerAnalytics(branchId: string, period: 'day' | 'week' | 'month' | 'year', date: string): Promise<CustomerAnalytics> {
-    const allB = USE_FIRESTORE_DATA ? await F.fsListBookings() : FirebaseMock.bookings;
+    const allB = USE_FIRESTORE_DATA ? await F.fsListBookingsForBranch(branchId) : FirebaseMock.bookings;
     const bookings = allB.filter((b) => b.branchName === branchId);
     const reportDate = new Date(date);
     let filteredBookings: Booking[] = [];
@@ -1346,19 +1880,24 @@ class FirebaseMock {
     return true;
   }
 
-  async exportFinancialReport(branchId: string, format: 'pdf' | 'excel', period: 'month' | 'year'): Promise<string> {
-    const records = USE_FIRESTORE_DATA
-      ? (await F.fsListFinancialRecords()).filter((r) => r.branchId === branchId)
-      : FirebaseMock.financialRecords.filter((r) => r.branchId === branchId);
-    const reportData = {
-      branchId,
-      period,
-      records,
-      totalRevenue: records.filter((r) => r.type === 'revenue').reduce((sum, r) => sum + r.amount, 0),
-      totalExpenses: records.filter((r) => r.type === 'expense').reduce((sum, r) => sum + r.amount, 0),
-      generatedAt: new Date().toISOString()
-    };
-    return JSON.stringify(reportData);
+  async exportFinancialReport(branchId: string, _format: 'pdf' | 'excel' | 'csv', _period: 'month' | 'year'): Promise<string> {
+    const [records, bookings] = await Promise.all([
+      USE_FIRESTORE_DATA
+        ? F.fsListFinancialRecords(branchId)
+        : Promise.resolve(FirebaseMock.financialRecords.filter((r) => r.branchId === branchId)),
+      this.getBookings(undefined, undefined, branchId),
+    ]);
+    const esc = (v: unknown) => `"${String(v ?? '').replace(/"/g, '""')}"`;
+    const rows: string[] = [
+      ['Date', 'Type', 'Category/Service', 'Amount (TRY)', 'Description'].map(esc).join(','),
+    ];
+    for (const b of bookings.filter((x) => x.status === 'Approved' || x.status === 'Completed')) {
+      rows.push([b.date, 'booking_revenue', b.service, b.amount, `${b.userName} (${b.barberName || b.barberId})`].map(esc).join(','));
+    }
+    for (const r of records) {
+      rows.push([r.date, r.type, r.category, r.amount, r.description].map(esc).join(','));
+    }
+    return rows.join('\n');
   }
 
   async backupData(branchId?: string): Promise<BackupData> {
