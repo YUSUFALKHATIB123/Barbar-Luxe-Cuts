@@ -1,8 +1,6 @@
 # Barbar Luxe Cuts — Phase 3 Final Remediation Report
 
-**Project Root:** `E:\barbar new`  
-**Repository:** `https://github.com/YUSUFALKHATIB123/Barbar-Luxe-Cuts`  
-**Firebase Project ID:** `barbar-luxe-cuts-yk-2026` (local Emulators ONLY; production untouched)  
+**Firebase Project:** Configured via `.firebaserc` / `.env.local` (local Emulators ONLY; production untouched)  
 **Active Branch:** `main`  
 **Pre-Remediation Checkpoint:** `backup/phase3-before-full-remediation`
 
@@ -85,10 +83,10 @@
 
 | Suite / Check | Exact Command | Passed | Failed | Skipped | Result |
 |---|---|---|---|---|---|
-| Cloud Functions TS Build | `Set-Location "e:\barbar new\functions"; npm run build` | — | 0 | 0 | **PASS** (`EXIT=0`) |
+| Cloud Functions TS Build | `cd functions && npm run build` | — | 0 | 0 | **PASS** (`EXIT=0`) |
 | Frontend TS Check | `npx tsc --noEmit` | — | 0 | 0 | **PASS** (`EXIT=0`) |
 | Frontend Vite Production Build | `npm run build` | — | 0 | 0 | **PASS** (`EXIT=0`, `dist/assets/index-afwugMKW.js`) |
-| Phase 3 Full Remediation (Emulator: auth, firestore, functions) | `npx firebase-tools emulators:exec --project barbar-luxe-cuts-yk-2026 --only "auth,firestore,functions" "node --test tests/phase3.full-remediation.test.mjs"` | **9** | **0** | 0 | **PASS** (`EXIT=0`) |
+| Phase 3 Full Remediation (Emulator: auth, firestore, functions) | `npx firebase-tools emulators:exec --only "auth,firestore,functions" "node --test tests/phase3.full-remediation.test.mjs"` | **9** | **0** | 0 | **PASS** (`EXIT=0`) |
 | Security Rules & Storage (Emulator: auth, firestore, storage) | `... --only "auth,firestore,storage" "node --test tests/security.rules.test.mjs"` | **9** | **0** | 0 | **PASS** (`EXIT=0`) |
 | Staging E2E Flows (Emulator: auth, firestore, storage) | `... --only "auth,firestore,storage" "node --test tests/e2e.staging.test.mjs"` | **6** | **0** | 0 | **PASS** (`EXIT=0`) |
 | Phase 2.1 Branch Identity (Emulator: auth, firestore) | `... --only "auth,firestore" "node --test tests/phase2-1.branch-identity.test.mjs"` | **4** | **0** | 0 | **PASS** (`EXIT=0`) |

@@ -1,63 +1,59 @@
 <div align="center">
-  <img src="docs/assets/banner.svg" alt="Barbar Luxe Cuts — Single-Salon, Multi-Branch Booking & Operations Platform" width="100%" />
+  <img src="docs/assets/banner.svg" alt="Luxe Cuts — Multi-Branch Salon Booking & Operations Platform" width="100%" />
 </div>
 
 <br />
 
 # Barbar Luxe Cuts
 
-**Barbar Luxe Cuts** is a commercial booking and operations management platform built for **a single salon business operating multiple branches** in Turkey (`Europe/Istanbul`). It combines a mobile-first bilingual (Arabic / English) customer booking experience with server-enforced atomic slot reservations, branch-scoped staff operations, and owner-level oversight.
+**Barbar Luxe Cuts** is a mobile-first appointment booking and operations platform built for **a single salon business operating multiple branches** in Turkey (`Europe/Istanbul`). It pairs a bilingual (Arabic / English) customer booking experience with real-time slot management and role-based dashboards for barbers, branch managers, and the salon owner.
 
-> **Product Scope:** Single-salon, multi-branch management system (not a multi-tenant SaaS platform or open marketplace).  
-> **Current Status:** Active development — backend security rules, Cloud Functions, and business logic are verified in local Firebase Emulators (**69/69 automated tests passing across 9 suites**). Secondary admin UI panels and full manual browser E2E testing are still in progress; **not yet deployed to production**.
-
----
-
-## Key Features
-
-- **Atomic Slot Engine & Double-Booking Prevention** — Transactional Cloud Functions (`createBooking`, `createStaffBooking`, `rescheduleBooking`) lock non-PII `barberSlots` documents with idempotent `clientRequestId` support and a 1-hour server-authoritative hold for pending bookings.
-- **Shared Fixed Branch Service Catalog** — One authoritative service and pricing catalog per branch (`branchCatalog/{branchId}`), managed by the Owner or assigned Branch Manager; prices and durations are always resolved server-side.
-- **Timezone & Scheduling Controls (`Europe/Istanbul`)** — Fixed 4-day maximum advance booking window, mandatory Sunday weekly closure (no override), configurable Mon–Sat branch operating hours, time-bound barber unavailability with auto-expiry & early return, and owner-managed full-day / partial-day branch closures.
-- **Structured Booking Lifecycle** — Customer self-reschedule (1x, >= 1 hour before appointment), unlimited staff rescheduling, staff-proposed alternative times with customer confirmation, and barber-first cancellation requests with automatic 30-minute escalation to the Branch Manager.
-- **Bank Transfer Verification & Manual Refund Tracking** — Validated receipt uploads (`image/*` / `application/pdf`), staff-only transfer verification, and automatic manual refund obligations (`status: 'due'`) when prepaid bookings are cancelled or impacted by closures.
-- **Barber-Specific Customer Blocking & Post-Completion Reviews** — Per-barber customer blocklists (never salon-wide) and server-enforced post-completion ratings (1–5 stars + optional comment) aggregated into customer-safe `publicBarbers` profiles.
+> **Scope:** Single-salon, multi-branch system (not a multi-tenant SaaS or marketplace).
 
 ---
 
-## Application Preview
+## Main Features
 
-Captured from the live local application (`http://127.0.0.1:3000/`) running against local Firebase Emulators with zero production data or PII:
+- **Real-Time Booking & Slot Integrity** — Transactional slot reservations prevent double-booking, enforce a 4-day advance window, respect branch operating hours and fixed Sunday closures, and hold pending requests for 1 hour.
+- **Shared Branch Service Catalog** — Each branch maintains one authoritative catalog of services, durations, and prices in Turkish Lira (`₺`).
+- **Flexible Staff Scheduling** — Barbers manage temporary time-bound unavailability with automatic expiry and early return; the owner manages manual public holidays and full-day or partial-day branch closures.
+- **Structured Rescheduling & Cancellations** — Customers can self-reschedule once (at least 1 hour ahead) and submit cancellation requests routed to their barber first, escalating to the branch manager if unanswered after 30 minutes.
+- **Payments, Refunds & Reviews** — Supports pay-at-salon and verified bank transfers, manual refund tracking for cancelled prepaid appointments, per-barber customer blocking, and post-completion 1–5 star ratings.
 
-| Customer Onboarding | Google Sign-In & Role Entry |
+---
+
+## Application Screenshots
+
+Captured directly from the running local application against local Firebase Emulators:
+
+| Onboarding | Sign-In | Customer Discovery |
+| :---: | :---: | :---: |
+| <img src="docs/screenshots/01-onboarding.png" alt="Onboarding Screen" width="240" /> | <img src="docs/screenshots/02-auth-signin.png" alt="Sign-In Screen" width="240" /> | <img src="docs/screenshots/03-customer-home.png" alt="Customer Home and Barber Discovery" width="240" /> |
+| *Bilingual welcome & swipe-to-start entry.* | *Google Sign-In with role-based routing.* | *Live branch & available barber discovery.* |
+
+| Barber Profile & Slot Picker | Branch Manager — Service Catalog |
 | :---: | :---: |
-| <img src="docs/screenshots/01-onboarding.png" alt="Barbar Luxe Cuts Onboarding Screen" width="320" /> | <img src="docs/screenshots/02-auth-signin.png" alt="Barbar Luxe Cuts Sign-In Screen" width="320" /> |
-| *Bilingual mobile-first onboarding flow with swipe-to-start entry.* | *Google Authentication entry routing automatically by Firebase Auth Custom Claims.* |
-
-*Additional authenticated screenshots (Customer Booking Flow, Barber Dashboard, Branch Manager & Owner Panels) will be added after full manual browser verification.*
+| <img src="docs/screenshots/04-barber-profile-booking.png" alt="Barber Profile and Time Slot Selection" width="260" /> | <img src="docs/screenshots/05-branch-manager-services.png" alt="Branch Manager Service Catalog" width="260" /> |
+| *Real-time slot grid, service selection & pricing.* | *Branch-scoped shared catalog management.* |
 
 ---
 
-## User Roles & Permissions
+## User Roles
 
-Authorization is enforced server-side via **Firebase Auth Custom Claims** (`role`, `branchId`), **Cloud Firestore Security Rules**, **Firebase Storage Rules**, and **Cloud Functions v2**.
-
-| Role | Scope | Core Capabilities |
+| Role | Scope | Capabilities |
 | :--- | :--- | :--- |
-| **`owner`** | All branches (`branchId: null`) | Assign staff roles & branches (`setUserRole`), manage all branches, services, holidays/closures (`manageBranchClosure`), manual refunds (`recordManualRefund`), and full analytics. |
-| **`branch_manager`** *(legacy: `admin`)* | Assigned branch only | Manage own-branch bookings, shared branch services/pricing, operating hours, financials, enable/disable own-branch barbers, and handle escalated cancellation requests. Cannot access other branches or assign roles. |
-| **`barber`** | Own assigned bookings & branch | View own bookings (isolated from peer barbers' PII), create walk-in bookings (`createStaffBooking`), set time-bound unavailability & early return, approve/reject customer cancellation requests, verify transfers, mark services completed, and block/unblock individual customers. |
-| **`customer`** *(legacy: `user`)* | Own profile & bookings | Discover visible barbers (`publicBarbers`), book within 4 days, self-reschedule once (>= 1h), request cancellations, confirm staff-proposed alternatives, and submit post-completion reviews. |
+| **Owner** | All branches | Manage branches, assign staff roles, configure holidays/closures, manage services, record manual refunds, and view analytics. |
+| **Branch Manager** | Assigned branch | Manage branch bookings, shared services & pricing, operating hours, financials, own-branch barbers, and escalated cancellations. |
+| **Barber** | Own schedule & branch | Manage assigned bookings, create walk-ins, set temporary unavailability, respond to cancellation requests, verify transfers, mark services completed, and block/unblock individual clients. |
+| **Customer** | Own account | Browse active barbers, book available slots, reschedule once, submit cancellation requests, and rate completed services. |
 
 ---
 
 ## Technology Stack
 
-| Layer | Technologies |
-| :--- | :--- |
-| **Frontend** | React 19, TypeScript 5.8, Vite 6.4, Capacitor 6 (Android / iOS) |
-| **Backend** | Firebase Cloud Functions v2 (Node 22, TypeScript), Firebase Admin SDK |
-| **Data & Auth** | Cloud Firestore, Firebase Authentication (Google Sign-In + Custom Claims), Firebase Storage |
-| **Testing** | Node.js `node:test`, Firebase Local Emulator Suite (Auth, Firestore, Storage, Functions) |
+- **Frontend:** React 19, TypeScript, Vite, Capacitor (Android / iOS)
+- **Backend:** Firebase Authentication (Custom Claims), Cloud Firestore, Firebase Storage, Cloud Functions v2 (Node 22)
+- **Testing:** Node.js test runner + Firebase Local Emulator Suite
 
 ---
 
@@ -65,129 +61,58 @@ Authorization is enforced server-side via **Firebase Auth Custom Claims** (`role
 
 ```mermaid
 flowchart LR
-    Client["React 19 + Vite / Capacitor Client"]
-    Auth["Firebase Auth (Custom Claims RBAC)"]
-    Rules["Firestore & Storage Security Rules"]
-    Fns["Cloud Functions v2 (Transactions & Triggers)"]
-    DB[("Cloud Firestore\nbookings · barberSlots · publicBarbers\nbranchCatalog · branchSettings · refunds")]
-    Storage[("Firebase Storage\navatars · receipts")]
+    App["React 19 / Capacitor App"]
+    Auth["Firebase Auth\n(Role & Branch Claims)"]
+    DB[("Cloud Firestore\nCatalog · Bookings · Slots")]
+    Fns["Cloud Functions v2\n(Booking & Operations Logic)"]
+    Storage[("Firebase Storage\nAvatars & Receipts")]
 
-    Client --> Auth
-    Client -->|Scoped Reads| Rules --> DB
-    Client -->|Validated Uploads| Storage
-    Client -->|Trusted Mutations| Fns --> DB
-    DB -->|onDocumentWritten| Fns
+    App --> Auth
+    App -->|Scoped Reads| DB
+    App -->|Uploads| Storage
+    App -->|Transactional Actions| Fns --> DB
 ```
 
 ---
 
-## Project Structure
-
-```text
-.
-├── docs/
-│   ├── assets/banner.svg                    # Custom SVG project banner
-│   ├── screenshots/                         # Verified local application screenshots
-│   ├── PROJECT_STATUS_AND_HANDOVER.md       # Complete handover, issue register & next steps
-│   ├── PHASE_3_FINAL_REMEDIATION_REPORT.md  # Detailed Phase 3 engineering & audit report
-│   └── PHASE_3_PROGRESS_LOG.md              # Stage-by-stage remediation log
-├── functions/
-│   └── src/
-│       ├── index.ts                         # Core callables (setUserRole, createBooking, reschedule, etc.)
-│       ├── operations.ts                    # Unavailability, closures, escalation, blocking, reviews, refunds
-│       └── helpers.ts                       # Europe/Istanbul timezone, 4-day window, catalog & slot helpers
-├── scripts/
-│   └── set-initial-owner.mjs                # Controlled one-time Owner initialization script
-├── src/
-│   ├── app/App.tsx                          # Session restoration & role-based screen routing
-│   ├── pages/                               # Customer, Barber, Branch Manager & Owner screens
-│   ├── services/                            # Firebase config, Firestore data layer & callable wrappers
-│   ├── types/                               # TypeScript domain models
-│   └── utils/                               # Slot calculations, branch identity & translations
-├── tests/                                   # 9 local Firebase Emulator security & integration test suites
-├── firebase.json                            # Emulator & Firebase service configuration
-├── firestore.rules                          # Least-privilege Firestore RBAC rules
-├── firestore.indexes.json                   # Composite Firestore indexes
-└── storage.rules                            # Scoped Storage upload & legacy receipt protection rules
-```
-
----
-
-## Local Development Setup
+## Installation & Local Setup
 
 ### Prerequisites
-- **Node.js 22+**
-- **Java 21+** (required by Firebase Local Emulator Suite; e.g., Android Studio JBR)
-- **Firebase CLI** (`npx firebase-tools`)
+- Node.js 22+
+- Java 21+ (for Firebase Local Emulators)
+- Firebase CLI (`npx firebase-tools`)
 
-### 1. Install Dependencies
-```powershell
+### 1. Configure Environment
+Copy `.env.example` to `.env.local` and fill in your Firebase web configuration placeholders. Never commit `.env.local`.
+
+### 2. Install & Build
+```bash
 npm install
-Set-Location functions; npm install; npm run build; Set-Location ..
+cd functions && npm install && npm run build && cd ..
 ```
 
-### 2. Start Local Firebase Emulators (Never Production)
-```powershell
-# Add Java to PATH if not already configured globally
-$env:PATH = "C:\Program Files\Android\Android Studio\jbr\bin;" + $env:PATH
-npx firebase-tools emulators:start --project barbar-luxe-cuts-yk-2026 --only "auth,firestore,storage,functions"
+### 3. Run Locally with Firebase Emulators
+```bash
+# Terminal 1 — Start local emulators
+npx firebase-tools emulators:start --project <your-firebase-project-id> --only "auth,firestore,storage,functions"
+
+# Terminal 2 — Start frontend connected to local emulators
+VITE_USE_FIREBASE_EMULATORS=true npm run dev
 ```
-- **Emulator UI:** `http://127.0.0.1:4000/` (Auth `:9099`, Firestore `:8080`, Storage `:9199`, Functions `:5001`)
+Open **`http://127.0.0.1:3000/`** (Emulator UI: `http://127.0.0.1:4000/`).
 
-### 3. Start Frontend Connected Strictly to Local Emulators
-```powershell
-$env:VITE_USE_FIREBASE_EMULATORS = "true"
-npm run dev
-```
-- Open **`http://127.0.0.1:3000/`** (matching `127.0.0.1` avoids cross-host storage partitioning with the Auth Emulator).
-
----
-
-## Environment Variables & Firebase Configuration
-
-Copy `.env.example` to `.env.local` and provide your Firebase Web SDK keys (`VITE_FIREBASE_API_KEY`, `VITE_FIREBASE_AUTH_DOMAIN`, `VITE_FIREBASE_PROJECT_ID`, `VITE_FIREBASE_STORAGE_BUCKET`, `VITE_FIREBASE_MESSAGING_SENDER_ID`, `VITE_FIREBASE_APP_ID`).
-
-> **Safety Warning:** Never commit `.env.local` (ignored by `.gitignore`). When developing locally against Emulators, **always** pass `VITE_USE_FIREBASE_EMULATORS=true` so the app connects to `127.0.0.1` instead of production Firebase.
-
----
-
-## Testing Instructions
-
-### Type-Checking & Production Builds
-```powershell
-Set-Location functions; npm run build; Set-Location ..
+### 4. Run Automated Checks
+```bash
 npx tsc --noEmit
 npm run build
 ```
-
-### Automated Local Emulator Suites (Run Sequentially)
-```powershell
-$env:PATH = "C:\Program Files\Android\Android Studio\jbr\bin;" + $env:PATH
-npx firebase-tools emulators:exec --project barbar-luxe-cuts-yk-2026 --only "auth,firestore,functions" "node --test tests/phase3.full-remediation.test.mjs"
-npx firebase-tools emulators:exec --project barbar-luxe-cuts-yk-2026 --only "auth,firestore,storage" "node --test tests/security.rules.test.mjs"
-npx firebase-tools emulators:exec --project barbar-luxe-cuts-yk-2026 --only "auth,firestore,storage" "node --test tests/e2e.staging.test.mjs"
-```
-All 9 suites in `tests/` (`security.rules`, `e2e.staging`, `phase2-1`, `phase2-2`, `phase2-2-1`, `phase2-2-2`, `phase2-3`, `phase2-6`, `phase3.full-remediation`) are verified at **69/69 tests passing**.
+Emulator test suites live in `tests/` and run sequentially via `firebase emulators:exec`.
 
 ---
 
-## Current Development Status & Documentation
+## Current Project Status
 
-- **Full Handover & Issue Register:** [docs/PROJECT_STATUS_AND_HANDOVER.md](docs/PROJECT_STATUS_AND_HANDOVER.md)
-- **Phase 3 Remediation & Audit Report:** [docs/PHASE_3_FINAL_REMEDIATION_REPORT.md](docs/PHASE_3_FINAL_REMEDIATION_REPORT.md)
-- **Phase 3 Progress Log:** [docs/PHASE_3_PROGRESS_LOG.md](docs/PHASE_3_PROGRESS_LOG.md)
-
----
-
-## Roadmap
-
-1. **Manual Browser Verification** — End-to-end walkthrough of Owner, Branch Manager, Barber, and Customer flows in a local desktop browser.
-2. **Remaining Admin & Checkout UI Panels** — Wire UI modals for existing Cloud Functions (Owner branch closures CRUD, manual refund recording, escalated cancellation decisions in Branch Manager dashboard, barber customer unblock list, in-app notification inbox, and checkout coupon input).
-3. **Production Hardening** — Bundle Tailwind CSS (remove Play CDN), code-split dashboards (`React.lazy` + Vite `manualChunks`), complete remaining backend TOCTOU & composite index hardening, and configure real bank/notification credentials before staged deployment.
-
----
-
-## Security & Deployment Notes
-
-- **Least-Privilege Rules:** `firestore.rules` and `storage.rules` deny all unauthenticated or cross-branch access by default. Private `users/{uid}` documents are never readable by customers; customer discovery reads strictly from the `publicBarbers` projection.
-- **No Production Deployment Performed:** Do not deploy rules, indexes, or Cloud Functions to `barbar-luxe-cuts-yk-2026` until all remaining High UI items and manual browser verification are complete and explicitly approved by the salon owner.
+- **Stage:** Active development — **not yet deployed or ready for production**.
+- **Verified:** Backend rules, Cloud Functions, core customer/barber booking flows, and 9 local Firebase Emulator test suites (**69/69 tests passing**).
+- **In Progress:** Remaining admin/checkout UI panels (branch closures UI, manual refund UI, escalated cancellation UI, notification inbox, checkout coupon input) and full manual browser E2E testing.
+- **Continuation Guide:** See [docs/PROJECT_STATUS_AND_HANDOVER.md](docs/PROJECT_STATUS_AND_HANDOVER.md).

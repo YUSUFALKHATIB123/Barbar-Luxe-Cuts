@@ -1,6 +1,6 @@
 # Phase 3 — Autonomous Full Remediation Progress Log
 
-**Project:** Barbar Luxe Cuts (`E:\barbar new`)  
+**Project:** Barbar Luxe Cuts  
 **Repository:** `https://github.com/YUSUFALKHATIB123/Barbar-Luxe-Cuts`  
 **Active Branch:** `main`  
 **Pre-Remediation Checkpoint:** `backup/phase3-before-full-remediation` (all 8 backup branches preserved)
